@@ -76,12 +76,15 @@ ALTER TABLE ai_api_audit_log ENABLE ROW LEVEL SECURITY;
 CREATE POLICY ai_audit_owner_select ON ai_api_audit_log
   FOR SELECT TO authenticated USING (user_id = auth.uid());
 
--- Retenção 90 dias — rotina semanal via pg_cron
+-- Retenção 90 dias — rotina semanal via pg_cron (idempotente: remove antes de reagendar)
+SELECT cron.unschedule('trim_ai_audit_log')
+  WHERE EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'trim_ai_audit_log');
+
 SELECT cron.schedule(
   'trim_ai_audit_log',
   '0 3 * * 0',  -- domingo às 3h
   $$DELETE FROM ai_api_audit_log WHERE created_at < now() - interval '90 days'$$
-) ON CONFLICT (jobname) DO UPDATE SET schedule = EXCLUDED.schedule, command = EXCLUDED.command;
+);
 
 -- ── 3. RPCs de gestão (rodam com auth.uid()) ─────────────────────────────────
 
@@ -123,7 +126,8 @@ BEGIN
   END IF;
 
   -- Gerar token: 'tbt_' + 32 bytes base64url (sem padding, sem whitespace)
-  v_raw    := gen_random_bytes(32);
+  -- Qualificar com extensions. porque o search_path é público e pgcrypto fica em extensions
+  v_raw    := extensions.gen_random_bytes(32);
   v_b64url := translate(replace(encode(v_raw, 'base64'), chr(10), ''), '+/=', '-_');
   v_token  := 'tbt_' || v_b64url;
   v_prefix := 'tbt_' || substring(v_b64url, 1, 8);
