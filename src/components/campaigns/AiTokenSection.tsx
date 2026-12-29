@@ -92,6 +92,9 @@ export function AiTokenSection({ campaignId }: Props) {
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null)
   const [revoking, setRevoking] = useState(false)
 
+  // — Section open/collapse state (closed by default) —
+  const [open, setOpen] = useState(false)
+
   // — Audit log state —
   const [audit, setAudit] = useState<AiAuditEntry[]>([])
   const [auditOpen, setAuditOpen] = useState(false)
@@ -181,13 +184,31 @@ export function AiTokenSection({ campaignId }: Props) {
         padding: 20,
       }}
     >
-      {/* ── Section header ─────────────────────────────────────────────── */}
-      <div style={{ marginBottom: 16 }}>
-        <div style={SECTION_HEADER}>{t('ai_token.section_title')}</div>
-        <div style={{ fontSize: 12, color: T.textMuted, marginTop: 4 }}>
-          {t('ai_token.section_hint')}
+      {/* ── Section toggle header ───────────────────────────────────────── */}
+      <button
+        type="button"
+        data-testid="ai-token-section-toggle"
+        aria-expanded={open}
+        onClick={() => setOpen(prev => !prev)}
+        style={{
+          background: 'transparent', border: 'none',
+          cursor: 'pointer', padding: 0,
+          display: 'flex', alignItems: 'flex-start', gap: 8,
+          textAlign: 'left', width: '100%',
+        }}
+      >
+        <span style={{ fontSize: 10, transform: open ? 'rotate(90deg)' : 'none', display: 'inline-block', color: T.textMuted, marginTop: 2 }}>▶</span>
+        <div>
+          <div style={SECTION_HEADER}>{t('ai_token.section_title')}</div>
+          <div style={{ fontSize: 12, color: T.textMuted, marginTop: 4 }}>
+            {t('ai_token.section_hint')}
+          </div>
         </div>
-      </div>
+      </button>
+
+      {/* ── Collapsible content ─────────────────────────────────────────── */}
+      {open && (
+      <div style={{ marginTop: 16 }}>
 
       {/* ── Create form ────────────────────────────────────────────────── */}
       <form
@@ -555,6 +576,8 @@ export function AiTokenSection({ campaignId }: Props) {
           </div>
         )}
       </div>
+      </div>
+      )}
     </div>
   )
 }

@@ -533,11 +533,6 @@ export default function CampaignDetail() {
           <TokenPresetsSection campaignId={id} isMaster={isMaster} />
         )}
 
-        {/* AI agent token section — master only */}
-        {id && isMaster && (
-          <AiTokenSection campaignId={id} />
-        )}
-
         {/* Maps section — full width */}
         {id && (
           <div style={{ gridColumn: '1 / -1' }}>
@@ -549,6 +544,13 @@ export default function CampaignDetail() {
         {id && (
           <div style={{ gridColumn: '1 / -1' }}>
             <CampaignRollLog campaignId={id} isMaster={isMaster} />
+          </div>
+        )}
+
+        {/* AI Integration — master only, full width, foot of page */}
+        {id && isMaster && (
+          <div style={{ gridColumn: '1 / -1' }}>
+            <AiTokenSection campaignId={id} />
           </div>
         )}
 
