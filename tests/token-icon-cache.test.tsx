@@ -125,7 +125,9 @@ vi.mock('@/services/campaign', () => ({
 
 vi.mock('@/services/realtime', () => ({
   subscribeCharacterChanges: () => () => {},
-  subscribeTokenChanges: () => () => {},
+  subscribeTokenChanges:     () => () => {},
+  subscribeFogChanges:       () => () => {},
+  subscribeMapsChanges:      () => () => {},
 }))
 
 vi.mock('@/components/dice/DicePanel',            () => ({ DicePanel:          () => null }))

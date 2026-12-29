@@ -139,6 +139,8 @@ vi.mock('@/services/realtime', () => ({
   subscribeCharacterChanges: (onChange: ChangeCb, onStatus: StatusCb) =>
     mockSubscribeCharacterChanges(onChange, onStatus),
   subscribeTokenChanges: () => () => {},
+  subscribeFogChanges:   () => () => {},
+  subscribeMapsChanges:  () => () => {},
 }))
 
 // ── Fixture ───────────────────────────────────────────────────────────────────

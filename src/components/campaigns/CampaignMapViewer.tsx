@@ -41,7 +41,7 @@ import {
 import type { CampaignTokenPreset } from '@/services/campaign-token-presets'
 import { listCampaignCharacters } from '@/services/campaign-characters'
 import { fetchCampaignCharacterImages, fetchLinkedCharactersDetails } from '@/services/campaign-view'
-import { subscribeCharacterChanges, subscribeTokenChanges } from '@/services/realtime'
+import { subscribeCharacterChanges, subscribeTokenChanges, subscribeFogChanges } from '@/services/realtime'
 import { getInitiative, saveInitiative } from '@/services/campaign-initiative'
 import { getAutoInitiative, updateAutoInitiative } from '@/services/campaign'
 import { CampaignInitiativePanel } from '@/components/campaigns/CampaignInitiativePanel'
@@ -1073,6 +1073,26 @@ export function CampaignMapViewer({ map, isMaster = false, expanded = false, onG
     }, FOG_POLL_MS)
     return () => { cancelled = true; clearInterval(id) }
   }, [map.id, isMaster, broadcast])
+
+  // Realtime fog changes for the master (INSERT/UPDATE on campaign_map_fog)
+  // Guard: if fogMode is active and the master is painting (drag in progress),
+  // skip the refetch to avoid clobbering in-flight fog state.
+  // Members continue with the 5 s poll above; they can migrate to this subscription in a future optimisation.
+  useEffect(() => {
+    if (!isMaster || broadcast) return
+    let cancelled = false
+    const cleanup = subscribeFogChanges(
+      map.id,
+      () => {
+        if (cancelled) return
+        // If master is actively painting fog, skip refetch (would clobber in-flight state)
+        if (fogMode) return
+        getMapFog(map.id).then(f => { if (!cancelled) setFog(f) }).catch(() => {})
+      },
+      () => {},
+    )
+    return () => { cancelled = true; cleanup() }
+  }, [map.id, isMaster, broadcast, fogMode])
 
   // ── BroadcastChannel — owner emits state; broadcast receiver applies it ─────
 
