@@ -18,6 +18,7 @@ import {
 import type { CampaignMap } from '@/services/campaign-maps'
 import { CampaignMapViewer } from './CampaignMapViewer'
 import { HelpHint } from '@/components/HelpHint'
+import { subscribeMapsChanges } from '@/services/realtime'
 
 const T = {
   surface:       '#15121C',
@@ -80,6 +81,18 @@ export function CampaignMapsSection({ campaignId, isMaster }: Props) {
       listCampaignMaps(campaignId).then(setMaps).catch(() => {})
     }, MAP_POLL_MS)
     return () => clearInterval(id)
+  }, [campaignId, isMaster])
+
+  // Realtime maps list changes for the master (INSERT/UPDATE on campaign_maps from AI agent)
+  // Members continue with the 15 s poll above; master has no poll so this is the only live update.
+  useEffect(() => {
+    if (!isMaster) return
+    const cleanup = subscribeMapsChanges(
+      campaignId,
+      () => { listCampaignMaps(campaignId).then(setMaps).catch(() => {}) },
+      () => {},
+    )
+    return cleanup
   }, [campaignId, isMaster])
 
   async function handleFileChange(e: React.ChangeEvent<HTMLInputElement>) {

@@ -87,6 +87,8 @@ vi.mock('@/services/realtime', () => ({
     onStatus('inactive')
     return () => {}
   },
+  subscribeFogChanges:  () => () => {},
+  subscribeMapsChanges: () => () => {},
 }))
 
 // ── campaign-view service — the target ───────────────────────────────────────

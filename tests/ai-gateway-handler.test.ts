@@ -138,7 +138,7 @@ describe('POST /mcp — JSON-RPC methods', () => {
     expect(body.result).toEqual({})
   })
 
-  it('tools/list returns all 9 tools (5 read + 4 write)', async () => {
+  it('tools/list returns all 11 tools (5 read + 6 write)', async () => {
     const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
       JSON.stringify({ jsonrpc: '2.0', method: 'tools/list', id: 3 }),
     )
@@ -155,7 +155,9 @@ describe('POST /mcp — JSON-RPC methods', () => {
     expect(names).toContain('move_token')
     expect(names).toContain('update_token')
     expect(names).toContain('delete_token')
-    expect(names).toHaveLength(9)
+    expect(names).toContain('publish_map')
+    expect(names).toContain('set_fog')
+    expect(names).toHaveLength(11)
   })
 
   it('tools/call get_campaign calls ai_get_campaign RPC', async () => {
@@ -220,6 +222,89 @@ describe('POST /mcp — JSON-RPC methods', () => {
     )
     await handleRequest(req, db)
     expect(mockRpc).toHaveBeenCalledWith('ai_list_characters', expect.objectContaining({ p_token_hash: expect.any(String) }))
+  })
+
+  it('tools/call publish_map calls ai_publish_map RPC', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({ data: { id: 'map-1', published: true }, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'publish_map', arguments: { map_id: 'map-1', published: true } }, id: 20 }),
+    )
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    expect(mockRpc).toHaveBeenCalledWith('ai_publish_map', expect.objectContaining({
+      p_token_hash: expect.any(String),
+      p_map_id:     'map-1',
+      p_published:  true,
+    }))
+  })
+
+  it('tools/call publish_map sets error 400 when map_id missing', async () => {
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'publish_map', arguments: { published: true } }, id: 21 }),
+    )
+    const res = await handleRequest(req, makeDb())
+    expect(res.status).toBe(200)
+    const body = await res.json() as { error: { code: number } }
+    expect(body.error.code).toBe(400)
+  })
+
+  it('tools/call publish_map sets error 400 when published is not a boolean', async () => {
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'publish_map', arguments: { map_id: 'map-1', published: 'yes' } }, id: 22 }),
+    )
+    const res = await handleRequest(req, makeDb())
+    expect(res.status).toBe(200)
+    const body = await res.json() as { error: { code: number } }
+    expect(body.error.code).toBe(400)
+  })
+
+  it('tools/call set_fog calls ai_set_fog RPC', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({ data: { mapId: 'map-1', enabled: true, revealedCount: 0 }, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'set_fog', arguments: { map_id: 'map-1', enabled: true, reveal: 'none' } }, id: 23 }),
+    )
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    expect(mockRpc).toHaveBeenCalledWith('ai_set_fog', expect.objectContaining({
+      p_token_hash: expect.any(String),
+      p_map_id:     'map-1',
+      p_enabled:    true,
+      p_reveal:     'none',
+    }))
+  })
+
+  it('tools/call set_fog without optional fields omits them from RPC args', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({ data: { mapId: 'map-1', enabled: false, revealedCount: 0 }, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'set_fog', arguments: { map_id: 'map-1' } }, id: 24 }),
+    )
+    await handleRequest(req, db)
+    const rpcArgs = (mockRpc.mock.calls[0] as [string, Record<string, unknown>])[1]
+    expect(rpcArgs).not.toHaveProperty('p_enabled')
+    expect(rpcArgs).not.toHaveProperty('p_reveal')
+  })
+
+  it('tools/call set_fog sets error 400 when map_id missing', async () => {
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'set_fog', arguments: {} }, id: 25 }),
+    )
+    const res = await handleRequest(req, makeDb())
+    expect(res.status).toBe(200)
+    const body = await res.json() as { error: { code: number } }
+    expect(body.error.code).toBe(400)
+  })
+
+  it('tools/call set_fog sets error 400 when reveal is invalid', async () => {
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'set_fog', arguments: { map_id: 'map-1', reveal: 'partial' } }, id: 26 }),
+    )
+    const res = await handleRequest(req, makeDb())
+    expect(res.status).toBe(200)
+    const body = await res.json() as { error: { code: number } }
+    expect(body.error.code).toBe(400)
   })
 
   it('tools/call unknown tool sets JSON-RPC error code 404', async () => {
@@ -361,5 +446,30 @@ describe('REST /v1/', () => {
     const req = makeRequest('/v1/campaign', 'GET', withToken(VALID_TOKEN))
     const res = await handleRequest(req, makeDb({ rpc: mockRpc }))
     expect(res.status).toBe(403)
+  })
+
+  it('POST /v1/maps/:id/publish calls publish_map tool', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({ data: { id: 'map-5', published: true }, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/v1/maps/map-5/publish', 'POST', withToken(VALID_TOKEN), JSON.stringify({ published: true }))
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    expect(mockRpc).toHaveBeenCalledWith('ai_publish_map', expect.objectContaining({
+      p_map_id:    'map-5',
+      p_published: true,
+    }))
+  })
+
+  it('POST /v1/maps/:id/fog calls set_fog tool', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({ data: { mapId: 'map-5', enabled: true, revealedCount: 0 }, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/v1/maps/map-5/fog', 'POST', withToken(VALID_TOKEN), JSON.stringify({ enabled: true, reveal: 'none' }))
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    expect(mockRpc).toHaveBeenCalledWith('ai_set_fog', expect.objectContaining({
+      p_map_id:  'map-5',
+      p_enabled: true,
+      p_reveal:  'none',
+    }))
   })
 })

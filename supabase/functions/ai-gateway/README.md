@@ -37,6 +37,8 @@ POST   /functions/v1/ai-gateway/v1/tokens          → create_token  (escopo wri
 POST   /functions/v1/ai-gateway/v1/tokens/:id/move → move_token    (escopo write)
 PATCH  /functions/v1/ai-gateway/v1/tokens/:id      → update_token  (escopo write)
 DELETE /functions/v1/ai-gateway/v1/tokens/:id      → delete_token  (escopo write)
+POST   /functions/v1/ai-gateway/v1/maps/:id/publish → publish_map  (escopo write)
+POST   /functions/v1/ai-gateway/v1/maps/:id/fog     → set_fog      (escopo write)
 ```
 
 ### Health
@@ -60,6 +62,8 @@ Não requer token. Resposta: `{"ok":true,"service":"ai-gateway"}`
 | `move_token`      | `write` | Move token existente (`token_id`, `x`, `y`) |
 | `update_token`    | `write` | Atualiza atributos do token (`token_id`, `patch`: label/color/size/conditions/characterId/hpMax) |
 | `delete_token`    | `write` | Remove token do mapa (`token_id`) |
+| `publish_map`     | `write` | Publica ou esconde um mapa (`map_id`, `published: boolean`) — efeito imediato para todos os viewers |
+| `set_fog`         | `write` | Controla fog of war de um mapa (`map_id`; opcional: `enabled: boolean`, `reveal: "all"\|"none"`) |
 
 ## Deploy
 
@@ -119,6 +123,25 @@ curl -X PATCH $BASE/v1/tokens/<token_id> \
 
 curl -X DELETE $BASE/v1/tokens/<token_id> \
   -H "Authorization: Bearer $TOKEN"
+
+# REST — publicar/esconder mapa (token com escopo write)
+curl -X POST $BASE/v1/maps/<map_id>/publish \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"published":true}'
+
+# REST — controlar fog of war (token com escopo write)
+# Habilitar fog e cobrir todas as células:
+curl -X POST $BASE/v1/maps/<map_id>/fog \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"enabled":true,"reveal":"none"}'
+
+# Revelar todas as células (mantém enabled atual):
+curl -X POST $BASE/v1/maps/<map_id>/fog \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"reveal":"all"}'
 ```
 
 ## Configuração de cliente MCP (exemplo genérico)

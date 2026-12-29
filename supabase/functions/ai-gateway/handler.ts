@@ -120,6 +120,31 @@ const TOOLS = [
       required: ['token_id'],
     },
   },
+  {
+    name: 'publish_map',
+    description: 'Publish or hide a map. Requires write scope. When published=true the map becomes visible to players; when false it is hidden. This change takes effect immediately for all viewers.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        map_id:    { type: 'string',  description: 'UUID of the map' },
+        published: { type: 'boolean', description: 'true to publish (visible to players), false to hide' },
+      },
+      required: ['map_id', 'published'],
+    },
+  },
+  {
+    name: 'set_fog',
+    description: 'Control fog of war on a map. Requires write scope. enabled=false means fog is off (all visible). enabled=true with reveal="none" covers all cells; reveal="all" reveals all cells. Omit reveal to keep current revealed state.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        map_id:  { type: 'string',  description: 'UUID of the map' },
+        enabled: { type: 'boolean', description: 'Enable or disable fog of war (optional)' },
+        reveal:  { type: 'string',  enum: ['all', 'none'], description: '"all" reveals every cell, "none" covers every cell (optional)' },
+      },
+      required: ['map_id'],
+    },
+  },
 ]
 
 // ── Tool → scope map (for audit log on rejection) ────────────────────────────
@@ -129,6 +154,8 @@ const TOOL_SCOPE: Record<string, string> = {
   move_token:   'write',
   update_token: 'write',
   delete_token: 'write',
+  publish_map:  'write',
+  set_fog:      'write',
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -274,6 +301,42 @@ async function callTool(
         p_token_hash: hash,
         p_token_id:   tokenId,
       })
+      if (error) throw error
+      return data
+    }
+    case 'publish_map': {
+      const mapId = args['map_id']
+      if (!mapId || typeof mapId !== 'string') {
+        throw { message: 'TBT_VALIDATION: map_id required' }
+      }
+      const published = args['published']
+      if (typeof published !== 'boolean') {
+        throw { message: 'TBT_VALIDATION: published must be a boolean' }
+      }
+      const { data, error } = await db.rpc('ai_publish_map', {
+        p_token_hash: hash,
+        p_map_id:     mapId,
+        p_published:  published,
+      })
+      if (error) throw error
+      return data
+    }
+    case 'set_fog': {
+      const mapId = args['map_id']
+      if (!mapId || typeof mapId !== 'string') {
+        throw { message: 'TBT_VALIDATION: map_id required' }
+      }
+      const reveal = args['reveal']
+      if (reveal !== undefined && reveal !== 'all' && reveal !== 'none') {
+        throw { message: 'TBT_VALIDATION: reveal must be "all" or "none"' }
+      }
+      const rpcArgs: Record<string, unknown> = {
+        p_token_hash: hash,
+        p_map_id:     mapId,
+      }
+      if (args['enabled'] !== undefined) rpcArgs['p_enabled'] = args['enabled']
+      if (reveal !== undefined) rpcArgs['p_reveal'] = reveal
+      const { data, error } = await db.rpc('ai_set_fog', rpcArgs)
       if (error) throw error
       return data
     }
@@ -431,6 +494,22 @@ async function handleRest(
     toolName = 'delete_token'
     const tokenId = seg.split('/')[1]
     args = { token_id: tokenId }
+  }
+
+  // ── POST /v1/maps/{id}/publish → publish_map ────────────────────────────────
+  else if (method === 'POST' && /^maps\/[^/]+\/publish$/.test(seg)) {
+    toolName = 'publish_map'
+    const mapId = seg.split('/')[1]
+    const body = await readBody()
+    args = { map_id: mapId, ...body }
+  }
+
+  // ── POST /v1/maps/{id}/fog → set_fog ────────────────────────────────────────
+  else if (method === 'POST' && /^maps\/[^/]+\/fog$/.test(seg)) {
+    toolName = 'set_fog'
+    const mapId = seg.split('/')[1]
+    const body = await readBody()
+    args = { map_id: mapId, ...body }
   }
 
   else {
