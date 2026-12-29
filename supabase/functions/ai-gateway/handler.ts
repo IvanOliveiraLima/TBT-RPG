@@ -55,7 +55,81 @@ const TOOLS = [
     description: 'List player characters linked to this campaign.',
     inputSchema: { type: 'object', properties: {}, required: [] },
   },
+  {
+    name: 'create_token',
+    description: 'Create a new token on a map. Requires write scope. Returns the created token.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        map_id:       { type: 'string',  description: 'UUID of the target map' },
+        x:            { type: 'number',  description: 'X position (Leaflet lng, 0=left edge)' },
+        y:            { type: 'number',  description: 'Y position (Leaflet lat, 0=bottom edge)' },
+        label:        { type: 'string',  description: 'Token label (optional)' },
+        color:        { type: 'string',  description: 'Hex color e.g. #C0392B (optional)' },
+        size:         { type: 'integer', description: 'Size in grid cells 1–5 (optional, default 1)' },
+        hp_max:       { type: 'integer', description: 'Max HP (optional)' },
+        character_id: { type: 'string',  description: 'ID of a character linked to this campaign (optional)' },
+      },
+      required: ['map_id', 'x', 'y'],
+    },
+  },
+  {
+    name: 'move_token',
+    description: 'Move an existing token to a new position. Requires write scope.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        token_id: { type: 'string', description: 'UUID of the token to move' },
+        x:        { type: 'number', description: 'New X position (Leaflet lng)' },
+        y:        { type: 'number', description: 'New Y position (Leaflet lat)' },
+      },
+      required: ['token_id', 'x', 'y'],
+    },
+  },
+  {
+    name: 'update_token',
+    description: 'Update token fields (partial patch). Requires write scope. Allowed patch keys: label, color, size, conditions, characterId, hpMax.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        token_id: { type: 'string', description: 'UUID of the token to update' },
+        patch: {
+          type: 'object',
+          description: 'Partial update. Allowed keys: label, color, size, conditions, characterId, hpMax',
+          properties: {
+            label:       { type: 'string' },
+            color:       { type: 'string' },
+            size:        { type: 'integer' },
+            conditions:  { type: 'array', items: { type: 'string' } },
+            characterId: { type: 'string' },
+            hpMax:       { type: 'integer' },
+          },
+        },
+      },
+      required: ['token_id', 'patch'],
+    },
+  },
+  {
+    name: 'delete_token',
+    description: 'Delete a token from a map. Requires write scope.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        token_id: { type: 'string', description: 'UUID of the token to delete' },
+      },
+      required: ['token_id'],
+    },
+  },
 ]
+
+// ── Tool → scope map (for audit log on rejection) ────────────────────────────
+
+const TOOL_SCOPE: Record<string, string> = {
+  create_token: 'write',
+  move_token:   'write',
+  update_token: 'write',
+  delete_token: 'write',
+}
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -130,6 +204,79 @@ async function callTool(
       if (error) throw error
       return data
     }
+    case 'create_token': {
+      const mapId = args['map_id']
+      if (!mapId || typeof mapId !== 'string') {
+        throw { message: 'TBT_VALIDATION: map_id required' }
+      }
+      const x = args['x']
+      const y = args['y']
+      if (x === undefined || y === undefined) {
+        throw { message: 'TBT_VALIDATION: x and y required' }
+      }
+      const rpcArgs: Record<string, unknown> = {
+        p_token_hash: hash,
+        p_map_id:     mapId,
+        p_x:          x,
+        p_y:          y,
+      }
+      if (args['label']        !== undefined) rpcArgs['p_label']        = args['label']
+      if (args['color']        !== undefined) rpcArgs['p_color']        = args['color']
+      if (args['size']         !== undefined) rpcArgs['p_size']         = args['size']
+      if (args['hp_max']       !== undefined) rpcArgs['p_hp_max']       = args['hp_max']
+      if (args['character_id'] !== undefined) rpcArgs['p_character_id'] = args['character_id']
+      const { data, error } = await db.rpc('ai_create_token', rpcArgs)
+      if (error) throw error
+      return data
+    }
+    case 'move_token': {
+      const tokenId = args['token_id']
+      if (!tokenId || typeof tokenId !== 'string') {
+        throw { message: 'TBT_VALIDATION: token_id required' }
+      }
+      const x = args['x']
+      const y = args['y']
+      if (x === undefined || y === undefined) {
+        throw { message: 'TBT_VALIDATION: x and y required' }
+      }
+      const { data, error } = await db.rpc('ai_move_token', {
+        p_token_hash: hash,
+        p_token_id:   tokenId,
+        p_x:          x,
+        p_y:          y,
+      })
+      if (error) throw error
+      return data
+    }
+    case 'update_token': {
+      const tokenId = args['token_id']
+      if (!tokenId || typeof tokenId !== 'string') {
+        throw { message: 'TBT_VALIDATION: token_id required' }
+      }
+      const patch = args['patch']
+      if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+        throw { message: 'TBT_VALIDATION: patch must be an object' }
+      }
+      const { data, error } = await db.rpc('ai_update_token', {
+        p_token_hash: hash,
+        p_token_id:   tokenId,
+        p_patch:      patch,
+      })
+      if (error) throw error
+      return data
+    }
+    case 'delete_token': {
+      const tokenId = args['token_id']
+      if (!tokenId || typeof tokenId !== 'string') {
+        throw { message: 'TBT_VALIDATION: token_id required' }
+      }
+      const { data, error } = await db.rpc('ai_delete_token', {
+        p_token_hash: hash,
+        p_token_id:   tokenId,
+      })
+      if (error) throw error
+      return data
+    }
     default:
       throw { message: `TBT_NOT_FOUND: unknown tool ${name}` }
   }
@@ -151,13 +298,14 @@ async function recordRejected(
   hash: string,
   tool: string,
   status: string,
+  scope = 'read',
 ): Promise<void> {
   try {
     await db.rpc('ai_record_rejected', {
       p_token_hash: hash,
-      p_tool: tool,
-      p_scope: 'read',
-      p_status: status,
+      p_tool:       tool,
+      p_scope:      scope,
+      p_status:     status,
     })
   } catch {
     // best-effort — never throw
@@ -209,10 +357,9 @@ async function handleMcp(req: Request, db: DbClient, hash: string): Promise<Resp
     } catch (err) {
       const msg = (err as { message?: string }).message ?? 'error'
       void recordRejected(
-        db,
-        hash,
-        name,
+        db, hash, name,
         msg.includes('TBT_RATE_LIMITED') ? 'rate_limited' : 'denied',
+        TOOL_SCOPE[name] ?? 'read',
       )
       return jsonrpcErr(id, errorToStatus(msg), msg)
     }
@@ -229,29 +376,65 @@ async function handleRest(
   db: DbClient,
   hash: string,
 ): Promise<Response> {
-  if (req.method !== 'GET') {
-    return json({ error: 'Method not allowed' }, 405)
-  }
-
-  // Extract path segment after /v1/
-  const seg = url.pathname.replace(/.*\/v1\//, '')
+  const seg    = url.pathname.replace(/.*\/v1\//, '')
+  const method = req.method
 
   let toolName: string
   let args: Record<string, unknown> = {}
 
-  if (seg === 'campaign') {
-    toolName = 'get_campaign'
-  } else if (seg === 'maps') {
-    toolName = 'list_maps'
-  } else if (seg.startsWith('maps/')) {
-    toolName = 'get_map'
-    args = { map_id: seg.slice(5) }
-  } else if (seg === 'combat') {
-    toolName = 'get_combat'
-  } else if (seg === 'characters') {
-    toolName = 'list_characters'
-  } else {
-    return json({ error: 'Not found' }, 404)
+  // Helper: parse JSON body, return {} on error
+  async function readBody(): Promise<Record<string, unknown>> {
+    try { return (await req.json()) as Record<string, unknown> }
+    catch { return {} }
+  }
+
+  // ── GET — read-only routes ─────────────────────────────────────────────────
+  if (method === 'GET') {
+    if (seg === 'campaign') {
+      toolName = 'get_campaign'
+    } else if (seg === 'maps') {
+      toolName = 'list_maps'
+    } else if (seg.startsWith('maps/')) {
+      toolName = 'get_map'
+      args = { map_id: seg.slice(5) }
+    } else if (seg === 'combat') {
+      toolName = 'get_combat'
+    } else if (seg === 'characters') {
+      toolName = 'list_characters'
+    } else {
+      return json({ error: 'Not found' }, 404)
+    }
+  }
+
+  // ── POST /v1/tokens → create_token ─────────────────────────────────────────
+  else if (method === 'POST' && seg === 'tokens') {
+    toolName = 'create_token'
+    args = await readBody()
+  }
+
+  // ── POST /v1/tokens/{id}/move → move_token ─────────────────────────────────
+  else if (method === 'POST' && /^tokens\/[^/]+\/move$/.test(seg)) {
+    toolName = 'move_token'
+    const tokenId = seg.split('/')[1]
+    args = { token_id: tokenId, ...await readBody() }
+  }
+
+  // ── PATCH /v1/tokens/{id} → update_token ───────────────────────────────────
+  else if (method === 'PATCH' && /^tokens\/[^/]+$/.test(seg)) {
+    toolName = 'update_token'
+    const tokenId = seg.split('/')[1]
+    args = { token_id: tokenId, patch: await readBody() }
+  }
+
+  // ── DELETE /v1/tokens/{id} → delete_token ──────────────────────────────────
+  else if (method === 'DELETE' && /^tokens\/[^/]+$/.test(seg)) {
+    toolName = 'delete_token'
+    const tokenId = seg.split('/')[1]
+    args = { token_id: tokenId }
+  }
+
+  else {
+    return json({ error: method === 'GET' ? 'Not found' : 'Method not allowed' }, method === 'GET' ? 404 : 405)
   }
 
   try {
@@ -260,10 +443,9 @@ async function handleRest(
   } catch (err) {
     const msg = (err as { message?: string }).message ?? 'error'
     void recordRejected(
-      db,
-      hash,
-      toolName,
+      db, hash, toolName,
       msg.includes('TBT_RATE_LIMITED') ? 'rate_limited' : 'denied',
+      TOOL_SCOPE[toolName] ?? 'read',
     )
     return json({ error: msg }, errorToStatus(msg))
   }

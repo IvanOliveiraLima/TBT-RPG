@@ -41,7 +41,7 @@ import {
 import type { CampaignTokenPreset } from '@/services/campaign-token-presets'
 import { listCampaignCharacters } from '@/services/campaign-characters'
 import { fetchCampaignCharacterImages, fetchLinkedCharactersDetails } from '@/services/campaign-view'
-import { subscribeCharacterChanges } from '@/services/realtime'
+import { subscribeCharacterChanges, subscribeTokenChanges } from '@/services/realtime'
 import { getInitiative, saveInitiative } from '@/services/campaign-initiative'
 import { getAutoInitiative, updateAutoInitiative } from '@/services/campaign'
 import { CampaignInitiativePanel } from '@/components/campaigns/CampaignInitiativePanel'
@@ -866,6 +866,8 @@ export function CampaignMapViewer({ map, isMaster = false, expanded = false, onG
   useEffect(() => { fogRef.current = fog }, [fog])
   // Tracks the last painted cell key so drag-paint skips redundant setFog calls for the same cell
   const lastPaintedCellRef = useRef<string | null>(null)
+  // Tracks the token being dragged by the master so realtime refetch doesn't clobber its in-flight position
+  const draggingTokenIdRef = useRef<string | null>(null)
   // Initiative tracker state + panel toggle (declared before broadcastSnapshotRef to avoid TDZ)
   const [tracker, setTracker] = useState<InitiativeTracker>(emptyTracker())
   // Timestamp of the last local tracker edit; suppresses remote poll adoption within grace period
@@ -970,6 +972,7 @@ export function CampaignMapViewer({ map, isMaster = false, expanded = false, onG
   }, [map.id, broadcast])
 
   // Poll tokens every 5 s for non-owners
+  // TODO: members can migrate from this poll to subscribeTokenChanges once verified in production
   useEffect(() => {
     if (isMaster || broadcast) return
     let cancelled = false
@@ -979,6 +982,31 @@ export function CampaignMapViewer({ map, isMaster = false, expanded = false, onG
         .catch(() => {})
     }, TOKEN_POLL_MS)
     return () => { cancelled = true; clearInterval(id) }
+  }, [map.id, isMaster, broadcast])
+
+  // Realtime token changes for the master (insert/update/delete via subscribeTokenChanges)
+  // Guard: if the master is dragging a token, skip the refetch for that token's upsert event
+  // so the in-flight position is not clobbered before dragend fires updateMapToken.
+  useEffect(() => {
+    if (!isMaster || broadcast) return
+    let cancelled = false
+    const cleanup = subscribeTokenChanges(
+      map.id,
+      (event) => {
+        if (cancelled) return
+        if (event.kind === 'delete') {
+          setTokens(prev => prev.filter(t => t.id !== event.id))
+        } else {
+          // upsert: skip refetch if this token is currently being dragged by the master
+          if (draggingTokenIdRef.current === event.id) return
+          listMapTokens(map.id)
+            .then(ts => { if (!cancelled) setTokens(ts) })
+            .catch(() => {})
+        }
+      },
+      () => {},
+    )
+    return () => { cancelled = true; cleanup() }
   }, [map.id, isMaster, broadcast])
 
   // Fetch areas on mount
@@ -3438,7 +3466,11 @@ export function CampaignMapViewer({ map, isMaster = false, expanded = false, onG
                     const linked = tracker.combatants.find(c => c.tokenId === tok.id)
                     if (linked) triggerHighlight({ combatantId: linked.id })
                   },
+                  dragstart() {
+                    draggingTokenIdRef.current = tok.id
+                  },
                   dragend(e: L.DragEndEvent) {
+                    draggingTokenIdRef.current = null
                     const latlng = (e.target as L.Marker).getLatLng()
                     const snapped = snapTokenPos(latlng.lng, latlng.lat, tok.size)
                     setTokens(prev => prev.map(tk => tk.id === tok.id ? { ...tk, x: snapped.x, y: snapped.y } : tk))

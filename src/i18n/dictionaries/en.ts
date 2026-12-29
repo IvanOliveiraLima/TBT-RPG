@@ -1080,6 +1080,8 @@ const en = {
   'ai_token.revoke_confirm':  'Confirm revoke',
   'ai_token.audit_title':     'Audit log',
   'ai_token.audit_empty':     'No recent activity.',
+  'ai_token.scope_read_write':    'Read + write',
+  'ai_token.scope_write_warning': 'Write scope lets the agent modify the campaign (place, move, edit and remove tokens).',
 
 } as const;
 
