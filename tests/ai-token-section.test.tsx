@@ -9,6 +9,15 @@ import { renderWithI18n } from './helpers/render'
 import { AiTokenSection } from '@/components/campaigns/AiTokenSection'
 import { AiTokenError } from '@/services/ai-tokens'
 
+// ── Mock supabase (AI_GATEWAY_URL) ────────────────────────────────────────────
+
+let mockGatewayUrl = ''
+
+vi.mock('@/lib/supabase', () => ({
+  get AI_GATEWAY_URL() { return mockGatewayUrl },
+  supabase: null,
+}))
+
 // ── Mock ai-tokens service ─────────────────────────────────────────────────────
 
 const mockCreateAiToken = vi.fn()
@@ -365,6 +374,113 @@ describe('AiTokenSection audit log', () => {
     await user.click(toggle)
     await waitFor(() => {
       expect(screen.queryByTestId('ai-token-audit-log')).toBeNull()
+    })
+  })
+})
+
+// ── Connection info block ─────────────────────────────────────────────────────
+
+describe('AiTokenSection connection info', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mockGatewayUrl = ''
+    mockListAiTokens.mockResolvedValue([])
+    mockListAiAudit.mockResolvedValue([])
+  })
+
+  it('renders the connection info block', async () => {
+    setup()
+    await waitFor(() => {
+      expect(screen.getByTestId('ai-connect-info')).toBeDefined()
+    })
+  })
+
+  it('shows EN connect title', async () => {
+    setup('en')
+    await waitFor(() => {
+      expect(screen.getByText('How to connect')).toBeDefined()
+    })
+  })
+
+  it('shows PT connect title', async () => {
+    setup('pt')
+    await waitFor(() => {
+      expect(screen.getByText('Como conectar')).toBeDefined()
+    })
+  })
+
+  it('shows resolved MCP endpoint when URL is configured', async () => {
+    mockGatewayUrl = 'https://test.supabase.co/functions/v1/ai-gateway'
+    setup()
+    await waitFor(() => {
+      expect(screen.getByTestId('ai-connect-endpoint').textContent).toBe(
+        'https://test.supabase.co/functions/v1/ai-gateway/mcp'
+      )
+    })
+  })
+
+  it('shows placeholder when URL is not configured', async () => {
+    mockGatewayUrl = ''
+    setup()
+    await waitFor(() => {
+      expect(screen.getByTestId('ai-connect-endpoint').textContent).toBe(
+        '<SUPABASE_URL>/functions/v1/ai-gateway/mcp'
+      )
+    })
+  })
+
+  it('placeholder does not contain the string "undefined"', async () => {
+    mockGatewayUrl = ''
+    setup()
+    await waitFor(() => {
+      expect(screen.getByTestId('ai-connect-endpoint').textContent).not.toContain('undefined')
+    })
+  })
+
+  it('copy endpoint button exists', async () => {
+    setup()
+    await waitFor(() => {
+      expect(screen.getByTestId('ai-connect-copy-endpoint-btn')).toBeDefined()
+    })
+  })
+})
+
+// ── Reveal snippet copy ───────────────────────────────────────────────────────
+
+describe('AiTokenSection reveal snippet button', () => {
+  const user = userEvent.setup()
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mockGatewayUrl = 'https://test.supabase.co/functions/v1/ai-gateway'
+    mockListAiTokens.mockResolvedValue([])
+    mockListAiAudit.mockResolvedValue([])
+  })
+
+  it('shows copy snippet button after token creation', async () => {
+    mockCreateAiToken.mockResolvedValue({ id: 't', token: 'tbt_X', prefix: 'tbt_Y', scopes: ['read'] })
+    setup()
+
+    const input = await screen.findByTestId('ai-token-name-input')
+    await user.type(input, 'Agent')
+    await user.click(screen.getByTestId('ai-token-create-btn'))
+
+    await waitFor(() => {
+      expect(screen.getByTestId('ai-token-copy-snippet-btn')).toBeDefined()
+    })
+  })
+
+  it('reveal block shows resolved endpoint', async () => {
+    mockCreateAiToken.mockResolvedValue({ id: 't', token: 'tbt_SECRET', prefix: 'tbt_Y', scopes: ['read'] })
+    setup('en')
+
+    const input = await screen.findByTestId('ai-token-name-input')
+    await user.type(input, 'Agent')
+    await user.click(screen.getByTestId('ai-token-create-btn'))
+
+    await waitFor(() => {
+      const revealEl = screen.getByTestId('ai-token-reveal')
+      expect(revealEl.textContent).toContain('https://test.supabase.co/functions/v1/ai-gateway/mcp')
     })
   })
 })

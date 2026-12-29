@@ -1082,6 +1082,12 @@ const en = {
   'ai_token.audit_empty':     'No recent activity.',
   'ai_token.scope_read_write':    'Read + write',
   'ai_token.scope_write_warning': 'Write scope lets the agent modify the campaign (place, move, edit and remove tokens).',
+  'ai_token.connect_title':        'How to connect',
+  'ai_token.connect_rest':         'REST base (alternative)',
+  'ai_token.connect_auth':         'Authentication',
+  'ai_token.connect_auth_hint':    'The token is shown only once at creation. If lost, create a new one.',
+  'ai_token.connect_transport':    'MCP Streamable HTTP — paste the endpoint into an MCP client (e.g. Claude Desktop) with the Authorization header above.',
+  'ai_token.connect_copy_snippet': 'Copy snippet',
 
 } as const;
 
