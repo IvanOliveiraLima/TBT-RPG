@@ -162,10 +162,6 @@ BEGIN
   )
   RETURNING * INTO v_row;
 
-  -- Auditoria (token_id, action, mapa e posição; sem payload sensível)
-  INSERT INTO ai_api_audit_log (token_id, user_id, campaign_id, tool, scope, status)
-  VALUES (v_auth.r_token_id, v_auth.r_user_id, v_auth.r_campaign_id, 'create_token', 'write', 'ok');
-
   RETURN jsonb_build_object(
     'id',          v_row.id,
     'mapId',       v_row.map_id,
@@ -218,10 +214,6 @@ BEGIN
   -- Atualizar posição
   UPDATE campaign_map_tokens SET x = p_x, y = p_y WHERE id = p_token_id;
 
-  -- Auditoria
-  INSERT INTO ai_api_audit_log (token_id, user_id, campaign_id, tool, scope, status)
-  VALUES (v_auth.r_token_id, v_auth.r_user_id, v_auth.r_campaign_id, 'move_token', 'write', 'ok');
-
   RETURN jsonb_build_object('id', p_token_id, 'x', p_x, 'y', p_y);
 END; $$;
 
@@ -269,6 +261,17 @@ BEGIN
     RAISE EXCEPTION 'TBT_VALIDATION: size must be 1–5';
   END IF;
 
+  -- Validar characterId se presente e não-vazio
+  IF p_patch ? 'characterId' AND NULLIF(p_patch->>'characterId', '') IS NOT NULL THEN
+    IF NOT EXISTS (
+      SELECT 1 FROM campaign_characters
+      WHERE campaign_id = v_auth.r_campaign_id
+        AND character_id = p_patch->>'characterId'
+    ) THEN
+      RAISE EXCEPTION 'TBT_VALIDATION: character not linked to this campaign';
+    END IF;
+  END IF;
+
   -- Aplicar patch parcial (apenas chaves presentes)
   UPDATE campaign_map_tokens SET
     label        = CASE WHEN p_patch ? 'label'       THEN p_patch->>'label'                         ELSE label        END,
@@ -279,10 +282,6 @@ BEGIN
     hp_max       = CASE WHEN p_patch ? 'hpMax'       THEN NULLIF(p_patch->>'hpMax', '')::int         ELSE hp_max       END
   WHERE id = p_token_id
   RETURNING * INTO v_tok;
-
-  -- Auditoria
-  INSERT INTO ai_api_audit_log (token_id, user_id, campaign_id, tool, scope, status)
-  VALUES (v_auth.r_token_id, v_auth.r_user_id, v_auth.r_campaign_id, 'update_token', 'write', 'ok');
 
   RETURN jsonb_build_object(
     'id',          v_tok.id,
@@ -330,10 +329,6 @@ BEGIN
 
   -- Deletar
   DELETE FROM campaign_map_tokens WHERE id = p_token_id;
-
-  -- Auditoria
-  INSERT INTO ai_api_audit_log (token_id, user_id, campaign_id, tool, scope, status)
-  VALUES (v_auth.r_token_id, v_auth.r_user_id, v_auth.r_campaign_id, 'delete_token', 'write', 'ok');
 
   RETURN jsonb_build_object('deleted', true, 'id', p_token_id);
 END; $$;
