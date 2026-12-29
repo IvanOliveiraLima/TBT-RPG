@@ -60,19 +60,20 @@ function toAudit(row: Record<string, unknown>): AiAuditEntry {
 
 /**
  * Create a new AI agent token for the given campaign.
- * Fatia 0: only 'read' scope is accepted.
+ * Fatia 1: accepts scopes ['read'] or ['read','write'] (write is normalised to include read by the RPC).
  * Returns the token plaintext once — caller must present it to the user immediately.
  */
 export async function createAiToken(
   campaignId: string,
   name: string,
+  scopes: string[] = ['read'],
 ): Promise<AiTokenCreated> {
   if (!supabase) throw new AiTokenError('not_authenticated')
 
   const { data, error } = await supabase.rpc('create_ai_token', {
     p_campaign_id: campaignId,
     p_name:        name.trim(),
-    p_scopes:      ['read'],
+    p_scopes:      scopes,
   })
 
   if (error) {

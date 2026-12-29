@@ -82,6 +82,7 @@ export function AiTokenSection({ campaignId }: Props) {
 
   // — Create form state —
   const [newName, setNewName] = useState('')
+  const [newScope, setNewScope] = useState<'read' | 'write'>('read')
   const [creating, setCreating] = useState(false)
   const [createError, setCreateError] = useState<string | null>(null)
   const [createdToken, setCreatedToken] = useState<string | null>(null)
@@ -113,7 +114,8 @@ export function AiTokenSection({ campaignId }: Props) {
     setCreateError(null)
     setCreatedToken(null)
     try {
-      const created = await createAiToken(campaignId, name)
+      const scopes = newScope === 'write' ? ['read', 'write'] : ['read']
+      const created = await createAiToken(campaignId, name, scopes)
       setCreatedToken(created.token)
       setNewName('')
       // Refresh list
@@ -228,14 +230,47 @@ export function AiTokenSection({ campaignId }: Props) {
           <span style={{ fontSize: 11, color: T.textMuted }}>
             {t('ai_token.scope_label')}
           </span>
-          <span style={{
-            fontSize: 12, color: T.textSecondary,
-            border: `1px solid ${T.borderSubtle}`,
-            borderRadius: 8, padding: '7px 10px',
-            fontFamily: T.sans,
-          }}>
-            {t('ai_token.scope_read')}
-          </span>
+          <div
+            data-testid="ai-token-scope-selector"
+            style={{ display: 'flex', gap: 4 }}
+          >
+            <button
+              type="button"
+              data-testid="ai-token-scope-read"
+              onClick={() => setNewScope('read')}
+              disabled={creating}
+              style={{
+                ...SMALL_BTN, fontSize: 11, padding: '6px 10px',
+                background: newScope === 'read' ? '#5B3FA820' : 'transparent',
+                border: `1px solid ${newScope === 'read' ? '#5B3FA8' : T.borderSubtle}`,
+                color: newScope === 'read' ? T.textPrimary : T.textSecondary,
+              }}
+            >
+              {t('ai_token.scope_read')}
+            </button>
+            <button
+              type="button"
+              data-testid="ai-token-scope-write"
+              onClick={() => setNewScope('write')}
+              disabled={creating}
+              style={{
+                ...SMALL_BTN, fontSize: 11, padding: '6px 10px',
+                background: newScope === 'write' ? 'rgba(212,160,23,0.15)' : 'transparent',
+                border: `1px solid ${newScope === 'write' ? T.gold : T.borderSubtle}`,
+                color: newScope === 'write' ? T.gold : T.textSecondary,
+              }}
+            >
+              {t('ai_token.scope_read_write')}
+            </button>
+          </div>
+          {newScope === 'write' && (
+            <div
+              data-testid="ai-token-scope-write-warning"
+              style={{ fontSize: 10, color: T.gold, maxWidth: 220, lineHeight: 1.4 }}
+            >
+              {t('ai_token.scope_write_warning')}
+            </div>
+          )}
         </div>
         <button
           type="submit"
@@ -386,8 +421,9 @@ export function AiTokenSection({ campaignId }: Props) {
                   style={{
                     fontSize: 10, letterSpacing: 0.5,
                     textTransform: 'uppercase',
-                    color: T.textMuted,
-                    border: `1px solid ${T.borderSubtle}`,
+                    color: s === 'write' ? T.gold : T.textMuted,
+                    background: s === 'write' ? 'rgba(212,160,23,0.08)' : 'transparent',
+                    border: `1px solid ${s === 'write' ? 'rgba(212,160,23,0.4)' : T.borderSubtle}`,
                     borderRadius: 5,
                     padding: '2px 6px',
                   }}

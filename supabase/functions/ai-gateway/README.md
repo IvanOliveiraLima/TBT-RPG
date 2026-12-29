@@ -27,11 +27,16 @@ Métodos suportados: `initialize`, `ping`, `tools/list`, `tools/call`
 ### REST
 
 ```
-GET /functions/v1/ai-gateway/v1/campaign
-GET /functions/v1/ai-gateway/v1/maps
-GET /functions/v1/ai-gateway/v1/maps/:id
-GET /functions/v1/ai-gateway/v1/combat
-GET /functions/v1/ai-gateway/v1/characters
+GET    /functions/v1/ai-gateway/v1/campaign
+GET    /functions/v1/ai-gateway/v1/maps
+GET    /functions/v1/ai-gateway/v1/maps/:id
+GET    /functions/v1/ai-gateway/v1/combat
+GET    /functions/v1/ai-gateway/v1/characters
+
+POST   /functions/v1/ai-gateway/v1/tokens          → create_token  (escopo write)
+POST   /functions/v1/ai-gateway/v1/tokens/:id/move → move_token    (escopo write)
+PATCH  /functions/v1/ai-gateway/v1/tokens/:id      → update_token  (escopo write)
+DELETE /functions/v1/ai-gateway/v1/tokens/:id      → delete_token  (escopo write)
 ```
 
 ### Health
@@ -44,13 +49,17 @@ Não requer token. Resposta: `{"ok":true,"service":"ai-gateway"}`
 
 ## Ferramentas MCP
 
-| Ferramenta        | Descrição |
-|-------------------|-----------|
-| `get_campaign`    | Nome, descrição, número de membros e mapas, mapa publicado ativo |
-| `list_maps`       | Todos os mapas da campanha (id, nome, publicado, dimensões, grade) |
-| `get_map`         | Mapa específico + tokens, áreas, marcadores, contagem de células de névoa reveladas |
-| `get_combat`      | Tracker de iniciativa: combatentes, HP, turno ativo, rodada |
-| `list_characters` | Personagens vinculados à campanha |
+| Ferramenta        | Escopo  | Descrição |
+|-------------------|---------|-----------|
+| `get_campaign`    | `read`  | Nome, descrição, número de membros e mapas, mapa publicado ativo |
+| `list_maps`       | `read`  | Todos os mapas da campanha (id, nome, publicado, dimensões, grade) |
+| `get_map`         | `read`  | Mapa específico + tokens, áreas, marcadores, contagem de células de névoa reveladas |
+| `get_combat`      | `read`  | Tracker de iniciativa: combatentes, HP, turno ativo, rodada |
+| `list_characters` | `read`  | Personagens vinculados à campanha |
+| `create_token`    | `write` | Coloca um novo token no mapa (`map_id`, `x`, `y`; opcional: `label`, `color`, `size`, `character_id`) |
+| `move_token`      | `write` | Move token existente (`token_id`, `x`, `y`) |
+| `update_token`    | `write` | Atualiza atributos do token (`token_id`, `patch`: label/color/size/conditions/characterId/hpMax) |
+| `delete_token`    | `write` | Remove token do mapa (`token_id`) |
 
 ## Deploy
 
@@ -87,10 +96,29 @@ curl -X POST $BASE/mcp \
   -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","method":"tools/call","params":{"name":"get_campaign","arguments":{}},"id":3}'
 
-# REST
+# REST — leitura
 curl $BASE/v1/campaign -H "Authorization: Bearer $TOKEN"
 curl $BASE/v1/maps     -H "Authorization: Bearer $TOKEN"
 curl $BASE/v1/combat   -H "Authorization: Bearer $TOKEN"
+
+# REST — escrita (token com escopo write)
+curl -X POST $BASE/v1/tokens \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"map_id":"<uuid>","x":100,"y":200,"label":"Goblin 1","color":"#c0392b","size":1}'
+
+curl -X POST $BASE/v1/tokens/<token_id>/move \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"x":150,"y":250}'
+
+curl -X PATCH $BASE/v1/tokens/<token_id> \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"label":"Goblin 1","color":"#8e44ad","conditions":["poisoned"]}'
+
+curl -X DELETE $BASE/v1/tokens/<token_id> \
+  -H "Authorization: Bearer $TOKEN"
 ```
 
 ## Configuração de cliente MCP (exemplo genérico)
@@ -115,7 +143,10 @@ curl $BASE/v1/combat   -H "Authorization: Bearer $TOKEN"
 - Mostrado uma única vez; depois só o prefixo identifica (`tbt_XXXXXXXX`).
 - Revogação imediata — revalidada a cada chamada.
 - Rate limit: 60/min · 1000/dia por token.
-- Escopo mínimo (`read`); `campaign_id` e `user_id` vêm **do token**, nunca do corpo da requisição.
+- Dois escopos: `read` (padrão) e `read+write` — selecionados na criação do token.
+- Ferramentas `write` retornam **403 `TBT_FORBIDDEN_SCOPE`** quando chamadas com token `read`-only.
+- Token da campanha A que tenta operar em recurso da campanha B recebe **403 `TBT_FORBIDDEN`**.
+- `campaign_id` e `user_id` vêm **do token**, nunca do corpo da requisição.
 - Revalida mestria a cada chamada — rebaixamento tem efeito imediato.
 - Audit log sem token e sem payload; retenção 90 dias.
 

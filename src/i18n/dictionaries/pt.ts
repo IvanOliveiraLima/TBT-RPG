@@ -1082,6 +1082,8 @@ const pt: Record<keyof typeof en, string> = {
   'ai_token.revoke_confirm':  'Confirmar revogação',
   'ai_token.audit_title':     'Log de auditoria',
   'ai_token.audit_empty':     'Sem atividade recente.',
+  'ai_token.scope_read_write':    'Leitura + escrita',
+  'ai_token.scope_write_warning': 'O escopo de escrita permite que o agente modifique a campanha (posicionar, mover, editar e remover tokens).',
 
 };
 

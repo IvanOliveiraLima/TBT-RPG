@@ -138,7 +138,7 @@ describe('POST /mcp — JSON-RPC methods', () => {
     expect(body.result).toEqual({})
   })
 
-  it('tools/list returns all 5 tools', async () => {
+  it('tools/list returns all 9 tools (5 read + 4 write)', async () => {
     const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
       JSON.stringify({ jsonrpc: '2.0', method: 'tools/list', id: 3 }),
     )
@@ -151,7 +151,11 @@ describe('POST /mcp — JSON-RPC methods', () => {
     expect(names).toContain('get_map')
     expect(names).toContain('get_combat')
     expect(names).toContain('list_characters')
-    expect(names).toHaveLength(5)
+    expect(names).toContain('create_token')
+    expect(names).toContain('move_token')
+    expect(names).toContain('update_token')
+    expect(names).toContain('delete_token')
+    expect(names).toHaveLength(9)
   })
 
   it('tools/call get_campaign calls ai_get_campaign RPC', async () => {
