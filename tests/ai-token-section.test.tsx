@@ -1,0 +1,370 @@
+/**
+ * Tests for src/components/campaigns/AiTokenSection.tsx
+ * Covers: render, create form, token reveal, revoke two-step, audit log toggle.
+ */
+import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { renderWithI18n } from './helpers/render'
+import { AiTokenSection } from '@/components/campaigns/AiTokenSection'
+import { AiTokenError } from '@/services/ai-tokens'
+
+// ── Mock ai-tokens service ─────────────────────────────────────────────────────
+
+const mockCreateAiToken = vi.fn()
+const mockListAiTokens = vi.fn()
+const mockRevokeAiToken = vi.fn()
+const mockListAiAudit = vi.fn()
+
+vi.mock('@/services/ai-tokens', () => ({
+  createAiToken: (...args: unknown[]) => mockCreateAiToken(...args),
+  listAiTokens: (...args: unknown[]) => mockListAiTokens(...args),
+  revokeAiToken: (...args: unknown[]) => mockRevokeAiToken(...args),
+  listAiAudit: (...args: unknown[]) => mockListAiAudit(...args),
+  AiTokenError: class AiTokenError extends Error {
+    constructor(public code: string) { super(code); this.name = 'AiTokenError' }
+  },
+}))
+
+// ── Fixtures ──────────────────────────────────────────────────────────────────
+
+const ACTIVE_TOKEN = {
+  id: 'tok-1',
+  name: 'Claude Desktop',
+  prefix: 'tbt_ABCDEFGH',
+  scopes: ['read'],
+  createdAt: '2026-01-01T00:00:00Z',
+  lastUsedAt: null,
+  revokedAt: null,
+}
+
+const REVOKED_TOKEN = {
+  ...ACTIVE_TOKEN,
+  id: 'tok-2',
+  name: 'Old Agent',
+  revokedAt: '2026-01-05T00:00:00Z',
+}
+
+function setup(lang: 'en' | 'pt' = 'en') {
+  return renderWithI18n(<AiTokenSection campaignId="camp-1" />, lang)
+}
+
+// ── Render ────────────────────────────────────────────────────────────────────
+
+describe('AiTokenSection render', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mockListAiTokens.mockResolvedValue([])
+    mockListAiAudit.mockResolvedValue([])
+  })
+
+  it('renders the section', async () => {
+    setup()
+    await waitFor(() => {
+      expect(screen.getByTestId('ai-token-section')).toBeDefined()
+    })
+  })
+
+  it('shows EN section title and hint', async () => {
+    setup('en')
+    await waitFor(() => {
+      expect(screen.getByText('AI Integration')).toBeDefined()
+      expect(screen.getByText(/AI agents can read campaign data/i)).toBeDefined()
+    })
+  })
+
+  it('shows PT section title', async () => {
+    setup('pt')
+    await waitFor(() => {
+      expect(screen.getByText('Integração com IA')).toBeDefined()
+    })
+  })
+
+  it('shows empty state when no tokens', async () => {
+    setup()
+    await waitFor(() => {
+      expect(screen.getByTestId('ai-token-empty')).toBeDefined()
+    })
+  })
+
+  it('shows create form', async () => {
+    setup()
+    await waitFor(() => {
+      expect(screen.getByTestId('ai-token-create-form')).toBeDefined()
+      expect(screen.getByTestId('ai-token-name-input')).toBeDefined()
+      expect(screen.getByTestId('ai-token-create-btn')).toBeDefined()
+    })
+  })
+
+  it('shows audit toggle', async () => {
+    setup()
+    await waitFor(() => {
+      expect(screen.getByTestId('ai-token-audit-toggle')).toBeDefined()
+    })
+  })
+})
+
+// ── Token list ────────────────────────────────────────────────────────────────
+
+describe('AiTokenSection token list', () => {
+  beforeEach(() => { vi.clearAllMocks(); mockListAiAudit.mockResolvedValue([]) })
+
+  it('renders active tokens', async () => {
+    mockListAiTokens.mockResolvedValue([ACTIVE_TOKEN])
+    setup()
+    await waitFor(() => {
+      expect(screen.getByTestId('ai-token-list')).toBeDefined()
+      expect(screen.getByTestId(`ai-token-row-${ACTIVE_TOKEN.id}`)).toBeDefined()
+      expect(screen.getByText('Claude Desktop')).toBeDefined()
+    })
+  })
+
+  it('shows revoke button for active token', async () => {
+    mockListAiTokens.mockResolvedValue([ACTIVE_TOKEN])
+    setup()
+    await waitFor(() => {
+      expect(screen.getByTestId(`ai-token-revoke-${ACTIVE_TOKEN.id}`)).toBeDefined()
+    })
+  })
+
+  it('shows revoked badge for revoked token (EN)', async () => {
+    mockListAiTokens.mockResolvedValue([REVOKED_TOKEN])
+    setup('en')
+    await waitFor(() => {
+      expect(screen.getByTestId(`ai-token-revoked-${REVOKED_TOKEN.id}`)).toBeDefined()
+      expect(screen.getByText('Revoked')).toBeDefined()
+    })
+  })
+
+  it('shows revoked badge for revoked token (PT)', async () => {
+    mockListAiTokens.mockResolvedValue([REVOKED_TOKEN])
+    setup('pt')
+    await waitFor(() => {
+      expect(screen.getByText('Revogado')).toBeDefined()
+    })
+  })
+
+  it('renders prefix with ellipsis', async () => {
+    mockListAiTokens.mockResolvedValue([ACTIVE_TOKEN])
+    setup()
+    await waitFor(() => {
+      expect(screen.getByText('tbt_ABCDEFGH…')).toBeDefined()
+    })
+  })
+})
+
+// ── Create token ──────────────────────────────────────────────────────────────
+
+describe('AiTokenSection create token', () => {
+  const user = userEvent.setup()
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mockListAiTokens.mockResolvedValue([])
+    mockListAiAudit.mockResolvedValue([])
+  })
+
+  it('submit button is disabled when name is empty', async () => {
+    setup()
+    await waitFor(() => {
+      const btn = screen.getByTestId('ai-token-create-btn') as HTMLButtonElement
+      expect(btn.disabled).toBe(true)
+    })
+  })
+
+  it('submit button is enabled when name is typed', async () => {
+    setup()
+    const input = await screen.findByTestId('ai-token-name-input')
+    await user.type(input, 'My Agent')
+    const btn = screen.getByTestId('ai-token-create-btn') as HTMLButtonElement
+    expect(btn.disabled).toBe(false)
+  })
+
+  it('shows token reveal after successful create', async () => {
+    const createdResult = { id: 'new-tok', token: 'tbt_LONGSECRETTOKEN', prefix: 'tbt_LONGSE', scopes: ['read'] }
+    mockCreateAiToken.mockResolvedValue(createdResult)
+    mockListAiTokens.mockResolvedValue([])
+    setup()
+
+    const input = await screen.findByTestId('ai-token-name-input')
+    await user.type(input, 'Claude Desktop')
+    await user.click(screen.getByTestId('ai-token-create-btn'))
+
+    await waitFor(() => {
+      expect(screen.getByTestId('ai-token-reveal')).toBeDefined()
+      expect(screen.getByText('tbt_LONGSECRETTOKEN')).toBeDefined()
+    })
+  })
+
+  it('shows EN reveal title', async () => {
+    mockCreateAiToken.mockResolvedValue({ id: 't', token: 'tbt_X', prefix: 'tbt_Y', scopes: ['read'] })
+    mockListAiTokens.mockResolvedValue([])
+    setup('en')
+
+    const input = await screen.findByTestId('ai-token-name-input')
+    await user.type(input, 'Agent')
+    await user.click(screen.getByTestId('ai-token-create-btn'))
+
+    await waitFor(() => {
+      expect(screen.getByText('Token created — copy it now')).toBeDefined()
+    })
+  })
+
+  it('dismiss button hides reveal', async () => {
+    mockCreateAiToken.mockResolvedValue({ id: 't', token: 'tbt_X', prefix: 'tbt_Y', scopes: ['read'] })
+    mockListAiTokens.mockResolvedValue([])
+    setup()
+
+    const input = await screen.findByTestId('ai-token-name-input')
+    await user.type(input, 'Agent')
+    await user.click(screen.getByTestId('ai-token-create-btn'))
+    await screen.findByTestId('ai-token-reveal')
+    await user.click(screen.getByTestId('ai-token-reveal-dismiss'))
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('ai-token-reveal')).toBeNull()
+    })
+  })
+
+  it('shows create error on failure', async () => {
+    mockCreateAiToken.mockRejectedValue(new AiTokenError('create_failed'))
+    setup()
+
+    const input = await screen.findByTestId('ai-token-name-input')
+    await user.type(input, 'Agent')
+    await user.click(screen.getByTestId('ai-token-create-btn'))
+
+    await waitFor(() => {
+      expect(screen.getByTestId('ai-token-create-error')).toBeDefined()
+    })
+  })
+
+  it('clears name input after successful create', async () => {
+    mockCreateAiToken.mockResolvedValue({ id: 't', token: 'tbt_X', prefix: 'tbt_Y', scopes: ['read'] })
+    mockListAiTokens.mockResolvedValue([])
+    setup()
+
+    const input = (await screen.findByTestId('ai-token-name-input')) as HTMLInputElement
+    await user.type(input, 'My Agent')
+    await user.click(screen.getByTestId('ai-token-create-btn'))
+
+    await waitFor(() => {
+      expect(input.value).toBe('')
+    })
+  })
+})
+
+// ── Revoke two-step ───────────────────────────────────────────────────────────
+
+describe('AiTokenSection revoke two-step', () => {
+  const user = userEvent.setup()
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mockListAiTokens.mockResolvedValue([ACTIVE_TOKEN])
+    mockListAiAudit.mockResolvedValue([])
+    mockRevokeAiToken.mockResolvedValue(undefined)
+  })
+
+  it('shows confirm + cancel after first click', async () => {
+    setup()
+    const revokeBtn = await screen.findByTestId(`ai-token-revoke-${ACTIVE_TOKEN.id}`)
+    await user.click(revokeBtn)
+
+    expect(screen.getByTestId(`ai-token-revoke-confirm-${ACTIVE_TOKEN.id}`)).toBeDefined()
+    expect(screen.getByTestId(`ai-token-revoke-cancel-${ACTIVE_TOKEN.id}`)).toBeDefined()
+  })
+
+  it('cancel hides confirm buttons', async () => {
+    setup()
+    const revokeBtn = await screen.findByTestId(`ai-token-revoke-${ACTIVE_TOKEN.id}`)
+    await user.click(revokeBtn)
+    await user.click(screen.getByTestId(`ai-token-revoke-cancel-${ACTIVE_TOKEN.id}`))
+
+    await waitFor(() => {
+      expect(screen.queryByTestId(`ai-token-revoke-confirm-${ACTIVE_TOKEN.id}`)).toBeNull()
+      expect(screen.getByTestId(`ai-token-revoke-${ACTIVE_TOKEN.id}`)).toBeDefined()
+    })
+  })
+
+  it('confirm calls revokeAiToken', async () => {
+    // After revoke, return updated list
+    mockListAiTokens
+      .mockResolvedValueOnce([ACTIVE_TOKEN])
+      .mockResolvedValue([{ ...ACTIVE_TOKEN, revokedAt: '2026-02-01T00:00:00Z' }])
+
+    setup()
+    const revokeBtn = await screen.findByTestId(`ai-token-revoke-${ACTIVE_TOKEN.id}`)
+    await user.click(revokeBtn)
+    await user.click(screen.getByTestId(`ai-token-revoke-confirm-${ACTIVE_TOKEN.id}`))
+
+    await waitFor(() => {
+      expect(mockRevokeAiToken).toHaveBeenCalledWith(ACTIVE_TOKEN.id)
+    })
+  })
+})
+
+// ── Audit log toggle ──────────────────────────────────────────────────────────
+
+describe('AiTokenSection audit log', () => {
+  const user = userEvent.setup()
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mockListAiTokens.mockResolvedValue([])
+  })
+
+  it('audit log is hidden by default', async () => {
+    mockListAiAudit.mockResolvedValue([])
+    setup()
+    await waitFor(() => {
+      expect(screen.queryByTestId('ai-token-audit-log')).toBeNull()
+    })
+  })
+
+  it('clicking toggle shows audit log', async () => {
+    mockListAiAudit.mockResolvedValue([])
+    setup()
+    const toggle = await screen.findByTestId('ai-token-audit-toggle')
+    await user.click(toggle)
+    await waitFor(() => {
+      expect(screen.getByTestId('ai-token-audit-log')).toBeDefined()
+    })
+  })
+
+  it('shows EN empty state when no audit entries', async () => {
+    mockListAiAudit.mockResolvedValue([])
+    setup('en')
+    const toggle = await screen.findByTestId('ai-token-audit-toggle')
+    await user.click(toggle)
+    await waitFor(() => {
+      expect(screen.getByText('No recent activity.')).toBeDefined()
+    })
+  })
+
+  it('shows audit entries', async () => {
+    mockListAiAudit.mockResolvedValue([
+      { tool: 'get_campaign', status: 'ok', createdAt: '2026-01-02T00:00:00Z' },
+    ])
+    setup()
+    const toggle = await screen.findByTestId('ai-token-audit-toggle')
+    await user.click(toggle)
+    await waitFor(() => {
+      expect(screen.getByTestId('ai-audit-entry-0')).toBeDefined()
+      expect(screen.getByText('get_campaign')).toBeDefined()
+      expect(screen.getByText('ok')).toBeDefined()
+    })
+  })
+
+  it('clicking toggle again hides audit log', async () => {
+    mockListAiAudit.mockResolvedValue([])
+    setup()
+    const toggle = await screen.findByTestId('ai-token-audit-toggle')
+    await user.click(toggle)
+    await screen.findByTestId('ai-token-audit-log')
+    await user.click(toggle)
+    await waitFor(() => {
+      expect(screen.queryByTestId('ai-token-audit-log')).toBeNull()
+    })
+  })
+})
