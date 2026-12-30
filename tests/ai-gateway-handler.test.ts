@@ -218,7 +218,8 @@ describe('POST /mcp — JSON-RPC methods', () => {
     expect(names).toContain('update_area')
     expect(names).toContain('delete_area')
     expect(names).toContain('clear_areas')
-    expect(names).toHaveLength(26)
+    expect(names).toContain('create_map')
+    expect(names).toHaveLength(27)
   })
 
   it('tools/call get_campaign calls ai_get_campaign RPC', async () => {
@@ -1896,3 +1897,236 @@ describe('map area tools', () => {
   })
 })
 
+
+// ── create_map tool ───────────────────────────────────────────────────────────
+
+describe('create_map tool', () => {
+  const b64 = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64')
+
+  function pngBytes(width: number, height: number): Uint8Array {
+    const b = new Uint8Array(33)
+    b.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0) // signature
+    b.set([0, 0, 0, 13], 8) // IHDR length
+    b.set([0x49, 0x48, 0x44, 0x52], 12) // "IHDR"
+    const dv = new DataView(b.buffer)
+    dv.setUint32(16, width)
+    dv.setUint32(20, height)
+    b[24] = 8; b[25] = 2 // bit depth / color type
+    return b
+  }
+
+  function jpegBytes(width: number, height: number): Uint8Array {
+    return new Uint8Array([
+      0xff, 0xd8,                                     // SOI
+      0xff, 0xe0, 0x00, 0x10,                         // APP0, length 16
+      0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+      0xff, 0xc0, 0x00, 0x11, 0x08,                   // SOF0, length 17, precision 8
+      (height >> 8) & 0xff, height & 0xff,
+      (width >> 8) & 0xff, width & 0xff,
+      0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01,
+    ])
+  }
+
+  function webpVp8xBytes(width: number, height: number): Uint8Array {
+    const b = new Uint8Array(30)
+    b.set([0x52, 0x49, 0x46, 0x46], 0)   // RIFF
+    b.set([0x57, 0x45, 0x42, 0x50], 8)   // WEBP
+    b.set([0x56, 0x50, 0x38, 0x58], 12)  // VP8X
+    const w = width - 1, h = height - 1
+    b[24] = w & 0xff; b[25] = (w >> 8) & 0xff; b[26] = (w >> 16) & 0xff
+    b[27] = h & 0xff; b[28] = (h >> 8) & 0xff; b[29] = (h >> 16) & 0xff
+    return b
+  }
+
+  function webpVp8lBytes(width: number, height: number): Uint8Array {
+    const b = new Uint8Array(25)
+    b.set([0x52, 0x49, 0x46, 0x46], 0)
+    b.set([0x57, 0x45, 0x42, 0x50], 8)
+    b.set([0x56, 0x50, 0x38, 0x4c], 12)  // VP8L
+    b[20] = 0x2f
+    const w = width - 1, h = height - 1
+    b[21] = w & 0xff
+    b[22] = ((w >> 8) & 0x3f) | ((h & 0x03) << 6)
+    b[23] = (h >> 2) & 0xff
+    b[24] = (h >> 10) & 0x0f
+    return b
+  }
+
+  function webpVp8Bytes(width: number, height: number): Uint8Array {
+    const b = new Uint8Array(30)
+    b.set([0x52, 0x49, 0x46, 0x46], 0)
+    b.set([0x57, 0x45, 0x42, 0x50], 8)
+    b.set([0x56, 0x50, 0x38, 0x20], 12)  // "VP8 "
+    b.set([0x9d, 0x01, 0x2a], 23)        // frame start code
+    b[26] = width & 0xff; b[27] = (width >> 8) & 0x3f
+    b[28] = height & 0xff; b[29] = (height >> 8) & 0x3f
+    return b
+  }
+
+  function createReq(args: Record<string, unknown>): Request {
+    return makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'create_map', arguments: args }, id: 21 }),
+    )
+  }
+
+  function bucketMocks(uploadError: { message: string } | null = null) {
+    const upload = vi.fn().mockResolvedValue({ error: uploadError })
+    const remove = vi.fn().mockResolvedValue({ error: null })
+    const from = vi.fn().mockReturnValue({ upload, remove })
+    return { upload, remove, from }
+  }
+
+  // ai_get_campaign → ai_create_map (echoes the created map)
+  function rpcOk() {
+    return vi.fn()
+      .mockResolvedValueOnce({ data: { id: 'camp-1', name: 'Camp' }, error: null } as RpcResult)
+      .mockImplementationOnce((_fn: string, a: Record<string, unknown>) => Promise.resolve({
+        data: {
+          id: a['p_map_id'], campaignId: 'camp-1', name: a['p_name'],
+          imagePath: a['p_image_path'], width: a['p_width'], height: a['p_height'],
+          published: a['p_published'],
+        },
+        error: null,
+      } as RpcResult))
+  }
+
+  async function resultOf(res: Response): Promise<Record<string, unknown>> {
+    const body = await res.json() as { result: { content: Array<{ text: string }> } }
+    return JSON.parse(body.result.content[0].text) as Record<string, unknown>
+  }
+
+  it('creates a hidden map from a PNG data URL, reading dimensions from the header', async () => {
+    const mockRpc = rpcOk()
+    const { upload, remove, from } = bucketMocks()
+    const res = await handleRequest(
+      createReq({ name: '  Caverna  ', image_base64: `data:image/png;base64,${b64(pngBytes(800, 600))}` }),
+      makeDb({ rpc: mockRpc, storage: { from } }),
+    )
+    expect(res.status).toBe(200)
+    const result = await resultOf(res)
+    expect(result).toMatchObject({ name: 'Caverna', width: 800, height: 600, published: false })
+    expect(result['imagePath']).toMatch(/^camp-1\/[0-9a-f-]{36}\.png$/)
+    expect(mockRpc).toHaveBeenNthCalledWith(1, 'ai_get_campaign', expect.anything())
+    expect(upload).toHaveBeenCalledWith(result['imagePath'], expect.any(Blob),
+      { contentType: 'image/png', upsert: false })
+    expect(mockRpc).toHaveBeenNthCalledWith(2, 'ai_create_map', expect.objectContaining({
+      p_name: 'Caverna', p_width: 800, p_height: 600, p_published: false,
+      p_grid_enabled: null, p_grid_size: null, p_grid_offset_x: null,
+      p_grid_offset_y: null, p_grid_color: null,
+    }))
+    expect(remove).not.toHaveBeenCalled()
+  })
+
+  it('parses JPEG and WebP (VP8X/VP8L/VP8) dimensions', async () => {
+    for (const [bytes, mime, ext, w, h] of [
+      [jpegBytes(1024, 768), 'image/jpeg', 'jpg', 1024, 768],
+      [webpVp8xBytes(1920, 1080), 'image/webp', 'webp', 1920, 1080],
+      [webpVp8lBytes(640, 480), 'image/webp', 'webp', 640, 480],
+      [webpVp8Bytes(320, 200), 'image/webp', 'webp', 320, 200],
+    ] as const) {
+      const mockRpc = rpcOk()
+      const { upload, from } = bucketMocks()
+      const res = await handleRequest(
+        createReq({ name: 'Mapa', image_base64: b64(bytes), content_type: mime }),
+        makeDb({ rpc: mockRpc, storage: { from } }),
+      )
+      expect(res.status).toBe(200)
+      const result = await resultOf(res)
+      expect(result).toMatchObject({ width: w, height: h })
+      expect(result['imagePath']).toMatch(new RegExp(`^camp-1/[0-9a-f-]{36}\\.${ext}$`))
+      expect(upload).toHaveBeenCalledWith(result['imagePath'], expect.any(Blob),
+        { contentType: mime, upsert: false })
+    }
+  })
+
+  it('forwards published=true and grid options', async () => {
+    const mockRpc = rpcOk()
+    const { from } = bucketMocks()
+    const res = await handleRequest(
+      createReq({
+        name: 'Arena', image_base64: b64(pngBytes(500, 500)), content_type: 'image/png',
+        published: true, grid_enabled: true, grid_size: 25,
+        grid_offset_x: 3, grid_offset_y: -2, grid_color: '#FF0000',
+      }),
+      makeDb({ rpc: mockRpc, storage: { from } }),
+    )
+    expect(res.status).toBe(200)
+    expect(await resultOf(res)).toMatchObject({ published: true })
+    expect(mockRpc).toHaveBeenNthCalledWith(2, 'ai_create_map', expect.objectContaining({
+      p_published: true, p_grid_enabled: true, p_grid_size: 25,
+      p_grid_offset_x: 3, p_grid_offset_y: -2, p_grid_color: '#FF0000',
+    }))
+  })
+
+  it('rejects invalid input before any RPC or storage write', async () => {
+    const png = b64(pngBytes(100, 100))
+    const cases: Array<Record<string, unknown>> = [
+      { name: '   ', image_base64: png, content_type: 'image/png' },
+      { name: 'x'.repeat(101), image_base64: png, content_type: 'image/png' },
+      { name: 'Mapa', image_base64: png, content_type: 'image/jpeg' }, // type mismatch
+      { name: 'Mapa', image_base64: 'https://example.com/map.png' },    // no external URL
+      // magic bytes ok but truncated header: no readable dimensions
+      { name: 'Mapa', image_base64: b64(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])), content_type: 'image/png' },
+      { name: 'Mapa', image_base64: png, content_type: 'image/png', published: 'yes' },
+      { name: 'Mapa', image_base64: png, content_type: 'image/png', grid_size: 0 },
+      { name: 'Mapa', image_base64: png, content_type: 'image/png', grid_color: 'red' },
+      // oversized payload is rejected before decoding (> 5 MiB)
+      { name: 'Mapa', image_base64: 'A'.repeat(7_000_000), content_type: 'image/png' },
+    ]
+    for (const args of cases) {
+      const mockRpc = vi.fn()
+      const { upload, from } = bucketMocks()
+      const res = await handleRequest(createReq(args), makeDb({ rpc: mockRpc, storage: { from } }))
+      const body = await res.json() as { error: { message: string } }
+      expect(body.error.message).toContain('TBT_VALIDATION')
+      // only the best-effort ai_record_rejected audit call may happen
+      expect(mockRpc).not.toHaveBeenCalledWith('ai_get_campaign', expect.anything())
+      expect(mockRpc).not.toHaveBeenCalledWith('ai_create_map', expect.anything())
+      expect(upload).not.toHaveBeenCalled()
+    }
+  })
+
+  it('removes the uploaded object when the RPC fails (quota)', async () => {
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: { id: 'camp-1' }, error: null } as RpcResult)
+      .mockResolvedValueOnce({
+        data: null,
+        error: { message: 'TBT_VALIDATION: map limit reached (20 maps per campaign)' },
+      } as RpcResult)
+    const { upload, remove, from } = bucketMocks()
+    const res = await handleRequest(
+      createReq({ name: 'Mapa', image_base64: b64(pngBytes(100, 100)), content_type: 'image/png' }),
+      makeDb({ rpc: mockRpc, storage: { from } }),
+    )
+    const body = await res.json() as { error: { message: string } }
+    expect(body.error.message).toContain('map limit reached')
+    expect(upload).toHaveBeenCalledTimes(1)
+    expect(remove).toHaveBeenCalledWith([upload.mock.calls[0][0]])
+  })
+
+  it('creates nothing when the upload fails', async () => {
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: { id: 'camp-1' }, error: null } as RpcResult)
+    const { remove, from } = bucketMocks({ message: 'storage down' })
+    const res = await handleRequest(
+      createReq({ name: 'Mapa', image_base64: b64(pngBytes(100, 100)), content_type: 'image/png' }),
+      makeDb({ rpc: mockRpc, storage: { from } }),
+    )
+    const body = await res.json() as { error: { message: string } }
+    expect(body.error.message).toContain('map image upload failed')
+    expect(mockRpc).not.toHaveBeenCalledWith('ai_create_map', expect.anything())
+    expect(remove).not.toHaveBeenCalled()
+  })
+
+  it('REST POST /v1/maps calls create_map', async () => {
+    const mockRpc = rpcOk()
+    const { from } = bucketMocks()
+    const req = makeRequest('/v1/maps', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ name: 'Via REST', image_base64: b64(jpegBytes(300, 200)), content_type: 'image/jpeg' }))
+    const res = await handleRequest(req, makeDb({ rpc: mockRpc, storage: { from } }))
+    expect(res.status).toBe(200)
+    const body = await res.json() as { data: Record<string, unknown> }
+    expect(body.data).toMatchObject({ name: 'Via REST', width: 300, height: 200, published: false })
+    expect(mockRpc).toHaveBeenNthCalledWith(2, 'ai_create_map', expect.anything())
+  })
+})
