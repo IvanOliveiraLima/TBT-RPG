@@ -16,6 +16,8 @@ Live at `ivanoliveiralima.github.io/TBT-RPG/`.
 - `tests/` — test files (Vitest)
 - `public/` — static assets
 - `worker/` — Cloudflare Worker for AI generation
+- `supabase/functions/ai-gateway/` — Edge Function do gateway de IA (MCP + REST)
+- `supabase/sql/` — migrações SQL aplicadas manualmente no Supabase (inclui as `ai_agent_*.sql`)
 - `.github/workflows/` — CI/CD (ci.yml + deploy.yml)
 - `README.md`, `CLAUDE.md`, `LICENSE`
 
@@ -76,6 +78,86 @@ If the production domain changes, update `ALLOWED_ORIGINS` in [worker/src/index.
 | `src/i18n/plural.ts` | `pluralKey(base, count)` helper for singular/plural variants |
 | `tests/helpers/render.tsx` | `renderWithI18n(ui, lang)` test helper for dual-lang assertions |
 | `worker/src/index.js` | Cloudflare Worker — proxies requests to Workers AI (llama-3.3-70b-instruct-fp8-fast), handles CORS |
+
+### AI Agent Gateway (external MCP/REST integration)
+
+External AI agents (Claude, ChatGPT, custom scripts) can **read and operate** a campaign via
+**MCP Streamable HTTP** or **REST**, scoped to **one campaign at a time**, authenticated by a
+**personal token** the master generates in the UI.
+
+#### Edge Function — `supabase/functions/ai-gateway/`
+
+| File | Role |
+|------|------|
+| `index.ts` | Deno entry point; builds the Supabase client with `service_role` key and calls `handleRequest` |
+| `handler.ts` | Dual transport (MCP `/mcp` + REST `/v1/*`); authenticates; dispatches to 20 tools |
+| `initiative.ts` | Pure copy of `src/domain/initiative.ts` functions (startCombat, nextTurn, …) — kept in sync manually |
+| `labels.ts` | Pure copy of `autoNumberLabel`/`escapeRegex` from `CampaignMapViewer.tsx` — kept in sync manually |
+| `README.md` | Complete API reference (all routes, tools, auth, curl examples, MCP client config) |
+
+Deploy: `npx supabase functions deploy ai-gateway --project-ref <ref> --no-verify-jwt`
+(`verify_jwt = false` in `supabase/config.toml` — the gateway uses its own token auth).
+
+#### Token / auth
+
+- Table `ai_api_tokens`: stores only the **SHA-256 hash** of the `tbt_<32-bytes-base64url>` token.
+  Shown to the user once; revocable instantly; scoped `read` or `read+write` per token.
+- `ai_authorize(hash, scope, op)` SECURITY DEFINER function: validates token, checks scope,
+  **revalidates mastery** via `is_campaign_master_uid` (the gateway has no `auth.uid()`), applies
+  **rate-limit** (60/min · 1000/day), and **writes the audit line**. All gateway RPCs are
+  SECURITY DEFINER granted only to `service_role`; `campaign_id` always comes from the token,
+  never from the request body; target resources (map/token/preset) are revalidated against the
+  token's campaign.
+
+#### Auditoria & limpeza
+
+- `ai_api_audit_log`: one line per operation, no payload. Auto-purged after 90 days
+  (`pg_cron` job `trim_ai_audit_log` — Sundays 03:00).
+- Revoked tokens purged after 90 days (`pg_cron` job `trim_ai_revoked_tokens` — Sundays 03:30).
+- **RPCs never insert audit** — only `ai_authorize` logs.
+
+#### Tools (20)
+
+| Scope | Tools |
+|-------|-------|
+| `read` | `get_campaign`, `list_maps`, `get_map`, `get_combat`, `list_characters`, `list_presets` |
+| `write` | `create_token`, `move_token`, `update_token`, `delete_token`, `publish_map`, `set_fog`, `start_combat`, `end_combat`, `next_turn`, `prev_turn`, `add_combatant`, `remove_combatant`, `set_combatant_hp`, `place_preset` |
+
+`place_preset` orchestrates 3–5 steps: `ai_get_preset` → `ai_get_map` (for auto-numbering) →
+optional `ai_update_token` rename → `ai_create_token` → optional `storage.copy` +
+`ai_set_token_image`. The label auto-numbering mirrors `autoNumberLabel` from the front-end.
+
+#### Propagação ao mestre
+
+- **Tokens & fog** reach the master's screen in ~1s via the existing `subscribeTokenChanges`/
+  `subscribeFogChanges` Realtime subscriptions.
+- **Maps (published)** via `subscribeMapsChanges`.
+- **Combat/initiative** via the existing 5s poll — no new Realtime subscription.
+- Players follow existing polls (tokens/fog 5s, maps 15s).
+- `place_preset` copies the preset image to `${campaignId}/tokens/${tokenId}.ext` in the
+  `campaign-maps` bucket using `service_role` (bypasses RLS).
+
+#### SQL files (apply manually in Supabase SQL editor, in order)
+
+```
+supabase/sql/ai_agent_tokens_read.sql      — auth, rate-limit, audit, read tools
+supabase/sql/ai_agent_tokens_write.sql     — write tools (create/move/update/delete token, publish_map, set_fog)
+supabase/sql/realtime_tokens.sql           — enable Realtime on campaign_map_tokens
+supabase/sql/ai_agent_maps_fog_write.sql   — write tools (fog, map visibility)
+supabase/sql/realtime_maps_fog.sql         — enable Realtime on campaign_maps + campaign_map_fog
+supabase/sql/ai_agent_combat_write.sql     — combat/initiative tools
+supabase/sql/ai_agent_presets.sql          — list_presets, ai_get_preset, ai_set_token_image
+supabase/sql/ai_agent_cleanup_revoked.sql  — pg_cron job for 90-day purge of revoked tokens
+```
+
+#### UI
+
+`AiTokenSection` (`src/components/campaigns/AiTokenSection.tsx`) — master-only, collapsible,
+in the `CampaignDetail` footer. Features: create/revoke tokens per campaign with scope selector
+(read / read+write); a "Como conectar" block showing the resolved MCP endpoint, REST base,
+`Authorization: Bearer <token>`, and a single "Copiar configuração" button that copies the full
+bundle in one click (uses the real token when freshly created, `<SEU_TOKEN>` placeholder otherwise).
+`AI_GATEWAY_URL` is exported from `src/lib/supabase.ts` (set via `VITE_AI_GATEWAY_URL` env var).
 
 ### store architecture
 
@@ -1508,6 +1590,41 @@ Complementa a biblioteca SRD com tradução e navegação.
 - **Filtro por classe (#347):** `SrdSpell.classes` (100% preenchido) vira filtro no buscador, junto de
   nível/escola; rótulos por i18n (`class.*`); combina com a busca por nome.
 
+### AI Agent Gateway — subsistema completo (COMPLETED — PRs #348–#358)
+
+Integração de agentes de IA externos com a campanha via MCP Streamable HTTP e REST.
+Backend (SQL + Edge Function) aplicado manualmente no Supabase; frontend no bundle normal.
+
+- **Fatia 0 — tokens de acesso e autenticação** (`ai_agent_tokens_read.sql`, #348):
+  Tabela `ai_api_tokens` (hash SHA-256, `tbt_` prefix, scopes, rate-limit 60/min + 1000/dia,
+  revogação); `ai_authorize` SECURITY DEFINER (valida token + scope + mestria + rate-limit +
+  grava auditoria); `ai_api_audit_log` (90 dias de retenção via cron `trim_ai_audit_log`).
+  Ferramentas de leitura: `get_campaign`, `list_maps`, `get_map`, `get_combat`, `list_characters`.
+- **Fatia 1 — ferramentas de escrita de tokens de mapa** (`ai_agent_tokens_write.sql`, #349):
+  `create_token`, `move_token`, `update_token`, `delete_token`. Realtime habilitado em
+  `campaign_map_tokens` (`realtime_tokens.sql`) — mudanças chegam à tela do mestre em ~1s.
+- **Fatia 2 — fog e publicação de mapa** (`ai_agent_maps_fog_write.sql`, #350):
+  `publish_map`, `set_fog`. Realtime em `campaign_maps` + `campaign_map_fog`
+  (`realtime_maps_fog.sql`).
+- **Fatia 3 — combate/iniciativa** (`ai_agent_combat_write.sql`, #351):
+  `start_combat`, `end_combat`, `next_turn`, `prev_turn`, `add_combatant`, `remove_combatant`,
+  `set_combatant_hp`. Lógica pura portada de `src/domain/initiative.ts` para `initiative.ts`
+  na Edge Function. Propagação via poll de 5s existente.
+- **Fatia 4 — presets de token** (`ai_agent_presets.sql`, #357):
+  `list_presets`, `place_preset`. Primeira operação de storage na Edge Function:
+  `place_preset` copia a imagem do preset para `${campaignId}/tokens/${tokenId}.ext` via
+  `service_role`; cada token tem cópia própria (apagar o token não afeta o preset).
+- **Fatia 4.1 — auto-numeração de labels** (#358): `place_preset` lê `ai_get_map` antes de criar
+  o token e aplica `autoNumberLabel` (portado de `CampaignMapViewer.tsx` para `labels.ts`) —
+  mesma lógica da UI: 1ª colocação "Goblin", 2ª renomeia o 1º para "Goblin 1" e cria "Goblin 2".
+- **Limpeza de tokens revogados** (`ai_agent_cleanup_revoked.sql`, #356): cron
+  `trim_ai_revoked_tokens` apaga tokens com `revoked_at < now() - 90 dias` (domingo 03:30).
+- **UI** (#353 + #355): `AiTokenSection` — seção colapsável no rodapé do `CampaignDetail`
+  (só mestre): criar/revogar tokens com escopo, bloco "Como conectar" com endpoint MCP resolvido
+  e botão "Copiar configuração" que copia bundle completo num clique (endpoint + base REST +
+  header `Authorization: Bearer <token>`; usa o token real logo após criação, `<SEU_TOKEN>`
+  após reload).
+
 ---
 
 ## Patterns established during C.1.c
@@ -2565,6 +2682,8 @@ New from combat panel milestone (#302–#305):
 | `campaigns` | Camp.1 | Campanhas com nome, descrição, ownerId, invite_code |
 | `campaign_members` | Camp.1 | Membership user ↔ campanha com role (master/player) |
 | `campaign_characters` | Camp.3 | Vinculações char ↔ campanha (character_id como text) |
+| `ai_api_tokens` | AI Gateway Fatia 0 | Tokens de acesso por campanha (hash SHA-256, scope, rate-limit, revogação) |
+| `ai_api_audit_log` | AI Gateway Fatia 0 | Auditoria de operações do gateway (sem payload); retenção 90 dias |
 
 ### Storage buckets
 
@@ -2581,6 +2700,18 @@ New from combat panel milestone (#302–#305):
 | `lookup_campaign_by_code(p_code text) returns table(r_id, r_name, r_description)` | Camp.2 | Busca campanha por código. Retorna apenas id/name/description (sem dados sensíveis) |
 | `accept_campaign_invite(p_code text) returns table(r_campaign_id, r_status)` | Camp.2 | Aceita convite atomicamente: verifica código, verifica se já é member, insere membership |
 | `regenerate_invite_code(p_campaign_id uuid) returns text` | Camp.2 | Owner-only. Gera novo código único e faz UPDATE na campanha |
+| `ai_authorize(p_token_hash text, p_scope text, p_op text) returns record` | AI Gateway Fatia 0 | Valida token + scope, revalida mestria, aplica rate-limit, insere linha de auditoria. Retorna `r_campaign_id`. Único ponto de autorização do gateway. |
+| `ai_list_presets(p_token_hash text) returns jsonb` | AI Gateway Fatia 4 | Lista presets da campanha do token |
+| `ai_get_preset(p_token_hash text, p_preset_id uuid) returns jsonb` | AI Gateway Fatia 4 | Detalha um preset com imagePath bruto (para cópia no storage) |
+| `ai_set_token_image(p_token_hash text, p_token_id uuid, p_image_path text) returns jsonb` | AI Gateway Fatia 4 | Atualiza image_path de um token existente |
+
+### pg_cron jobs
+
+| Job | Schedule | Action |
+|-----|----------|--------|
+| `trim_ai_audit_log` | Domingos 03:00 | Deleta linhas de `ai_api_audit_log` com `created_at < now() - 90 dias` |
+| `trim_ai_revoked_tokens` | Domingos 03:30 | Deleta tokens de `ai_api_tokens` com `revoked_at < now() - 90 dias` |
+| `trim_campaign_dice_rolls_ttl` | A cada 30 min | Deleta rolagens de `campaign_dice_rolls` com `created_at < now() - 12h` |
 
 ### Triggers
 
