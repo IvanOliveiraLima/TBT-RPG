@@ -41,7 +41,7 @@ import {
 import type { CampaignTokenPreset } from '@/services/campaign-token-presets'
 import { listCampaignCharacters } from '@/services/campaign-characters'
 import { fetchCampaignCharacterImages, fetchLinkedCharactersDetails } from '@/services/campaign-view'
-import { subscribeCharacterChanges, subscribeTokenChanges, subscribeFogChanges } from '@/services/realtime'
+import { subscribeCharacterChanges, subscribeTokenChanges, subscribeAreaChanges, subscribeFogChanges } from '@/services/realtime'
 import { getInitiative, saveInitiative } from '@/services/campaign-initiative'
 import { getAutoInitiative, updateAutoInitiative } from '@/services/campaign'
 import { CampaignInitiativePanel } from '@/components/campaigns/CampaignInitiativePanel'
@@ -868,6 +868,9 @@ export function CampaignMapViewer({ map, isMaster = false, expanded = false, onG
   const lastPaintedCellRef = useRef<string | null>(null)
   // Tracks the token being dragged by the master so realtime refetch doesn't clobber its in-flight position
   const draggingTokenIdRef = useRef<string | null>(null)
+  // Tracks the area being drag-edited by the master so realtime refetch doesn't
+  // clobber its in-flight draft geometry before handleAreaCommit persists it
+  const editingAreaIdRef = useRef<string | null>(null)
   // Initiative tracker state + panel toggle (declared before broadcastSnapshotRef to avoid TDZ)
   const [tracker, setTracker] = useState<InitiativeTracker>(emptyTracker())
   // Timestamp of the last local tracker edit; suppresses remote poll adoption within grace period
@@ -1029,6 +1032,33 @@ export function CampaignMapViewer({ map, isMaster = false, expanded = false, onG
         .catch(() => {})
     }, TOKEN_POLL_MS)
     return () => { cancelled = true; clearInterval(id) }
+  }, [map.id, isMaster, broadcast])
+
+  // Realtime area changes for the master (insert/update/delete via subscribeAreaChanges)
+  // Without this, areas created by the AI agent never appear until the map is
+  // reopened — the fetch above runs on mount only and the poll skips the master.
+  // Guard: if the master is drag-editing an area, skip the refetch for that
+  // area's upsert event so the in-flight draft is not clobbered before commit.
+  // Members keep the 5 s poll as fallback (same staging as tokens/fog).
+  useEffect(() => {
+    if (!isMaster || broadcast) return
+    let cancelled = false
+    const cleanup = subscribeAreaChanges(
+      map.id,
+      (event) => {
+        if (cancelled) return
+        if (event.kind === 'delete') {
+          setAreas(prev => prev.filter(a => a.id !== event.id))
+        } else {
+          if (editingAreaIdRef.current === event.id) return
+          listMapAreas(map.id)
+            .then(as => { if (!cancelled) setAreas(as) })
+            .catch(() => {})
+        }
+      },
+      () => {},
+    )
+    return () => { cancelled = true; cleanup() }
   }, [map.id, isMaster, broadcast])
 
   // Resolve signed URLs for tokens that have an image; dedup by path
@@ -1674,7 +1704,7 @@ export function CampaignMapViewer({ map, isMaster = false, expanded = false, onG
     if (!preview || preview.radius < 6) return
     const { x, y, radius, x2, y2 } = preview
     void createMapArea(map.id, { shape: areaShape, x, y, radius, color: areaColor, x2: x2 ?? null, y2: y2 ?? null })
-      .then(area => { setAreas(prev => [...prev, area]); setSelectedAreaId(area.id) })
+      .then(area => { setAreas(prev => (prev.some(a => a.id === area.id) ? prev : [...prev, area])); setSelectedAreaId(area.id) })
       .catch(() => {})
   }, [map.id, areaShape, areaColor])
 
@@ -1699,13 +1729,16 @@ export function CampaignMapViewer({ map, isMaster = false, expanded = false, onG
 
 
   const handleAreaDraftSet = useCallback((id: string, coords: { x?: number; y?: number; radius?: number; x2?: number | null; y2?: number | null }) => {
+    editingAreaIdRef.current = id
     setAreas(prev => prev.map(a => (a.id === id ? { ...a, ...coords } : a)))
   }, [])
 
   const handleAreaCommit = useCallback((id: string) => {
     const a = areasRef.current.find(x => x.id === id)
-    if (!a) return
-    void updateMapArea(id, { x: a.x, y: a.y, radius: a.radius, x2: a.x2, y2: a.y2 }).catch(() => {})
+    if (!a) { editingAreaIdRef.current = null; return }
+    void updateMapArea(id, { x: a.x, y: a.y, radius: a.radius, x2: a.x2, y2: a.y2 })
+      .catch(() => {})
+      .finally(() => { if (editingAreaIdRef.current === id) editingAreaIdRef.current = null })
   }, [])
 
   const handleRulerStart = useCallback((latlng: L.LatLng) => {

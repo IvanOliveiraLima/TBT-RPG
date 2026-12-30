@@ -126,6 +126,7 @@ vi.mock('@/services/campaign', () => ({
 vi.mock('@/services/realtime', () => ({
   subscribeCharacterChanges: () => () => {},
   subscribeTokenChanges:     () => () => {},
+  subscribeAreaChanges: () => () => {},
   subscribeFogChanges:       () => () => {},
   subscribeMapsChanges:      () => () => {},
 }))
