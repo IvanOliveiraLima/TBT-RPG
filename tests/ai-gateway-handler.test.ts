@@ -129,8 +129,40 @@ describe('POST /mcp — JSON-RPC methods', () => {
     const res = await handleRequest(req, makeDb())
     expect(res.status).toBe(200)
     const body = await res.json() as { result: { protocolVersion: string; serverInfo: { name: string } } }
-    expect(body.result.protocolVersion).toBe('2024-11-05')
+    // No version proposed → latest supported
+    expect(body.result.protocolVersion).toBe('2025-11-25')
     expect(body.result.serverInfo.name).toBe('TBT-RPG AI Gateway')
+  })
+
+  it('initialize echoes a supported protocolVersion proposed by the client', async () => {
+    for (const version of ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25']) {
+      const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+        JSON.stringify({ jsonrpc: '2.0', method: 'initialize', params: { protocolVersion: version }, id: 1 }),
+      )
+      const res = await handleRequest(req, makeDb())
+      expect(res.status).toBe(200)
+      const body = await res.json() as { result: { protocolVersion: string } }
+      expect(body.result.protocolVersion).toBe(version)
+    }
+  })
+
+  it('initialize falls back to latest supported for an unknown protocolVersion', async () => {
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'initialize', params: { protocolVersion: '1999-01-01' }, id: 1 }),
+    )
+    const res = await handleRequest(req, makeDb())
+    expect(res.status).toBe(200)
+    const body = await res.json() as { result: { protocolVersion: string } }
+    expect(body.result.protocolVersion).toBe('2025-11-25')
+  })
+
+  it('notifications/initialized is accepted with 202 and no body', async () => {
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+    )
+    const res = await handleRequest(req, makeDb())
+    expect(res.status).toBe(202)
+    expect(await res.text()).toBe('')
   })
 
   it('ping returns empty result', async () => {
@@ -600,6 +632,117 @@ describe('POST /mcp — JSON-RPC methods', () => {
     expect(res.status).toBe(200)
     const body = await res.json() as { error: { code: number } }
     expect(body.error.code).toBe(429)
+  })
+})
+
+// ── Input validation (color / HP) ─────────────────────────────────────────────
+
+describe('input validation — hex color and HP', () => {
+  async function callTool(name: string, args: Record<string, unknown>, db = makeDb()) {
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name, arguments: args }, id: 99 }),
+    )
+    const res = await handleRequest(req, db)
+    const body = await res.json() as { error?: { code: number; message: string } }
+    return { res, body }
+  }
+
+  it('create_token rejects a non-hex color before calling the RPC', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({ data: {}, error: null } as RpcResult)
+    const { body } = await callTool('create_token',
+      { map_id: 'map-1', x: 10, y: 10, color: 'not-a-color' }, makeDb({ rpc: mockRpc }))
+    expect(body.error?.code).toBe(400)
+    expect(body.error?.message).toContain('TBT_VALIDATION')
+    expect(mockRpc).not.toHaveBeenCalledWith('ai_create_token', expect.anything())
+  })
+
+  it('create_token rejects negative, zero and non-integer hp_max', async () => {
+    for (const hp_max of [-5, 0, 7.5, '7']) {
+      const { body } = await callTool('create_token', { map_id: 'map-1', x: 10, y: 10, hp_max })
+      expect(body.error?.code).toBe(400)
+      expect(body.error?.message).toContain('TBT_VALIDATION')
+    }
+  })
+
+  it('create_token accepts short and long hex colors with valid hp_max', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({ data: { id: 'tok-1' }, error: null } as RpcResult)
+    for (const color of ['#abc', '#A1B2C3']) {
+      const { body } = await callTool('create_token',
+        { map_id: 'map-1', x: 10, y: 10, color, hp_max: 10 }, makeDb({ rpc: mockRpc }))
+      expect(body.error).toBeUndefined()
+    }
+    expect(mockRpc).toHaveBeenCalledWith('ai_create_token',
+      expect.objectContaining({ p_color: '#A1B2C3', p_hp_max: 10 }))
+  })
+
+  it('update_token rejects invalid patch.color and patch.hpMax', async () => {
+    for (const patch of [{ color: 'red' }, { hpMax: -1 }, { hpMax: 0 }, { hpMax: 2.5 }]) {
+      const { body } = await callTool('update_token', { token_id: 'tok-1', patch })
+      expect(body.error?.code).toBe(400)
+      expect(body.error?.message).toContain('TBT_VALIDATION')
+    }
+  })
+
+  it('update_token still accepts patch.hpMax null (clears stored HP)', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({ data: { id: 'tok-1', hpMax: null }, error: null } as RpcResult)
+    const { body } = await callTool('update_token',
+      { token_id: 'tok-1', patch: { hpMax: null } }, makeDb({ rpc: mockRpc }))
+    expect(body.error).toBeUndefined()
+    expect(mockRpc).toHaveBeenCalledWith('ai_update_token', expect.anything())
+  })
+
+  it('add_combatant rejects negative or non-integer HP', async () => {
+    for (const args of [
+      { name: 'Goblin', initiative: 14, hp_current: -1 },
+      { name: 'Goblin', initiative: 14, hp_current: 7, hp_max: -7 },
+      { name: 'Goblin', initiative: 14, hp_current: 7, hp_max: 0 },
+      { name: 'Goblin', initiative: 14, hp_current: '7' },
+      { name: 'Goblin', initiative: 14, hp_current: 0 },
+    ]) {
+      const { body } = await callTool('add_combatant', args)
+      expect(body.error?.code).toBe(400)
+      expect(body.error?.message).toContain('TBT_VALIDATION')
+    }
+  })
+
+  it('add_combatant accepts hp_current 0 with an explicit hp_max', async () => {
+    const tracker = { active: false, round: 1, activeCombatantId: null, combatants: [] }
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: tracker, error: null } as RpcResult)
+      .mockResolvedValueOnce({ data: tracker, error: null } as RpcResult)
+    const { body } = await callTool('add_combatant',
+      { name: 'Goblin', initiative: 14, hp_current: 0, hp_max: 7 }, makeDb({ rpc: mockRpc }))
+    expect(body.error).toBeUndefined()
+    const setCall = mockRpc.mock.calls.find(c => c[0] === 'ai_set_initiative')!
+    const p = (setCall[1] as Record<string, unknown>)['p_tracker'] as { combatants: { hp?: { current: number; max: number } }[] }
+    expect(p.combatants[0]!.hp).toEqual({ current: 0, max: 7 })
+  })
+
+  it('set_combatant_hp rejects negative or non-integer current/max', async () => {
+    for (const args of [
+      { combatant_id: 'c1', current: -1 },
+      { combatant_id: 'c1', current: 4.5 },
+      { combatant_id: 'c1', current: 4, max: 0 },
+      { combatant_id: 'c1', current: 4, max: -10 },
+      { combatant_id: 'c1', current: '4' },
+    ]) {
+      const { body } = await callTool('set_combatant_hp', args)
+      expect(body.error?.code).toBe(400)
+      expect(body.error?.message).toContain('TBT_VALIDATION')
+    }
+  })
+
+  it('set_combatant_hp accepts current 0 keeping the stored max', async () => {
+    const tracker = { active: true, round: 1, activeCombatantId: 'c1', combatants: [{ id: 'c1', name: 'Goblin', initiative: 14, hp: { current: 7, max: 7 } }] }
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: tracker, error: null } as RpcResult)
+      .mockResolvedValueOnce({ data: tracker, error: null } as RpcResult)
+    const { body } = await callTool('set_combatant_hp',
+      { combatant_id: 'c1', current: 0 }, makeDb({ rpc: mockRpc }))
+    expect(body.error).toBeUndefined()
+    const setCall = mockRpc.mock.calls.find(c => c[0] === 'ai_set_initiative')!
+    const p = (setCall[1] as Record<string, unknown>)['p_tracker'] as { combatants: { hp?: { current: number; max: number } }[] }
+    expect(p.combatants[0]!.hp).toEqual({ current: 0, max: 7 })
   })
 })
 
