@@ -23,6 +23,19 @@ export interface RpcResult<T = unknown> {
 
 export interface StorageBucket {
   copy(from: string, to: string): Promise<{ error: { message: string } | null }>
+  list(prefix: string): Promise<{
+    data: Array<{ name: string }> | null
+    error: { message: string } | null
+  }>
+  download(path: string): Promise<{
+    data: Blob | null
+    error: { message: string } | null
+  }>
+  upload(
+    path: string,
+    body: Blob,
+    options?: { contentType?: string; upsert?: boolean },
+  ): Promise<{ error: { message: string } | null }>
 }
 
 export interface DbClient {
@@ -249,6 +262,22 @@ const TOOLS = [
       required: ['map_id', 'preset_id', 'x', 'y'],
     },
   },
+  {
+    name: 'place_character',
+    description: 'Place a linked player character on a map as a token labelled with the character\'s name, copying the character\'s portrait to the token when one exists. Fails if the character already has a token on that map. Requires write scope.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        map_id:       { type: 'string',  description: 'UUID of the target map' },
+        character_id: { type: 'string',  description: 'ID of a character linked to this campaign (from list_characters)' },
+        x:            { type: 'number',  description: 'X position (Leaflet lng, 0=left edge)' },
+        y:            { type: 'number',  description: 'Y position (Leaflet lat, 0=bottom edge)' },
+        color:        { type: 'string',  description: 'Hex color e.g. #C0392B (optional)' },
+        size:         { type: 'integer', description: 'Size in grid cells 1–5 (optional, default 1)' },
+      },
+      required: ['map_id', 'character_id', 'x', 'y'],
+    },
+  },
 ]
 
 // ── Tool → scope map (for audit log on rejection) ────────────────────────────
@@ -268,6 +297,7 @@ const TOOL_SCOPE: Record<string, string> = {
   remove_combatant: 'write',
   set_combatant_hp: 'write',
   place_preset:     'write',
+  place_character:  'write',
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -691,6 +721,117 @@ async function callTool(
 
       return token
     }
+    // ── place_character ────────────────────────────────────────────────────────
+    // Token for a linked player character, mirroring the UI palette flow:
+    // label = character name, portrait copied to the token image.
+    // Generates up to 4 audit lines: get_character (read), get_map (read),
+    // create_token (write), optional set_token_image (write).
+    // The portrait lives in the `character-images` bucket
+    // ({ownerUserId}/{characterId}/character.{ext}) while token images live in
+    // `campaign-maps` — storage copy is intra-bucket, so download + upload.
+    case 'place_character': {
+      const mapId       = args['map_id']
+      const characterId = args['character_id']
+      const x           = args['x']
+      const y           = args['y']
+      if (!mapId       || typeof mapId       !== 'string') throw { message: 'TBT_VALIDATION: map_id required' }
+      if (!characterId || typeof characterId !== 'string') throw { message: 'TBT_VALIDATION: character_id required' }
+      if (x === undefined || typeof x !== 'number')        throw { message: 'TBT_VALIDATION: x must be a number' }
+      if (y === undefined || typeof y !== 'number')        throw { message: 'TBT_VALIDATION: y must be a number' }
+      if (args['color'] !== undefined && args['color'] !== null) validateHexColor(args['color'], 'color')
+      if (args['size'] !== undefined && args['size'] !== null) {
+        const size = args['size']
+        if (typeof size !== 'number' || !Number.isInteger(size) || size < 1 || size > 5) {
+          throw { message: 'TBT_VALIDATION: size must be 1–5' }
+        }
+      }
+
+      // 1) Read character (authorizes + validates campaign membership)
+      const { data: characterData, error: e1 } = await db.rpc('ai_get_character', {
+        p_token_hash:   hash,
+        p_character_id: characterId,
+      })
+      if (e1) throw e1
+      const character = characterData as Record<string, unknown>
+
+      // 2) Read current map tokens — the UI palette disables characters that
+      //    already have a token on the map; mirror that instead of duplicating.
+      const { data: mapData, error: eMap } = await db.rpc('ai_get_map', {
+        p_token_hash: hash,
+        p_map_id:     mapId,
+      })
+      if (eMap) throw eMap
+      const mapObj = (mapData ?? {}) as Record<string, unknown>
+      const existingTokens = (mapObj['tokens'] ?? []) as Array<Record<string, unknown>>
+      const alreadyPlaced = existingTokens.find(t => t['characterId'] === characterId)
+      if (alreadyPlaced) {
+        throw {
+          message: `TBT_VALIDATION: character already has a token on this map (token ${alreadyPlaced['id']}); move or delete it instead of placing again`,
+        }
+      }
+
+      // 3) Fetch the portrait before creating anything, so a storage failure
+      //    does not leave an orphan token. No portrait is not an error: the
+      //    token is placed with the character's name only.
+      const ownerUserId = character['ownerUserId'] as string
+      const prefix = `${ownerUserId}/${characterId}`
+      let portrait: { blob: Blob; ext: string } | null = null
+      const { data: files, error: listErr } = await db.storage.from('character-images').list(prefix)
+      if (listErr) throw { message: `TBT_INTERNAL: portrait lookup failed: ${listErr.message}` }
+      const portraitFile = (files ?? []).find(f => {
+        const dotIdx = f.name.lastIndexOf('.')
+        return (dotIdx > -1 ? f.name.slice(0, dotIdx) : f.name) === 'character'
+      })
+      if (portraitFile) {
+        const { data: blob, error: dlErr } = await db.storage
+          .from('character-images')
+          .download(`${prefix}/${portraitFile.name}`)
+        if (dlErr || !blob) {
+          throw { message: `TBT_INTERNAL: portrait download failed: ${dlErr?.message ?? 'empty file'}` }
+        }
+        portrait = { blob, ext: portraitFile.name.split('.').pop() ?? 'png' }
+      }
+
+      // 4) Create the linked token labelled with the character's name
+      const createArgs: Record<string, unknown> = {
+        p_token_hash:   hash,
+        p_map_id:       mapId,
+        p_x:            x,
+        p_y:            y,
+        p_label:        character['characterName'],
+        p_character_id: characterId,
+      }
+      if (args['color'] !== undefined && args['color'] !== null) createArgs['p_color'] = args['color']
+      if (args['size']  !== undefined && args['size']  !== null) createArgs['p_size']  = args['size']
+      const { data: tokenData, error: e2 } = await db.rpc('ai_create_token', createArgs)
+      if (e2) throw e2
+      const token = tokenData as Record<string, unknown>
+
+      // 5) Upload the portrait as the token's own image (same path pattern as
+      //    place_preset / setTokenImageFromCharacterPortrait in the UI)
+      if (portrait) {
+        const campaignId = character['campaignId'] as string
+        const tokenId    = token['id'] as string
+        const dest       = `${campaignId}/tokens/${tokenId}.${portrait.ext}`
+
+        const { error: uploadErr } = await db.storage.from('campaign-maps').upload(dest, portrait.blob, {
+          contentType: portrait.blob.type || undefined,
+          upsert: true,
+        })
+        if (uploadErr) throw { message: `TBT_INTERNAL: portrait upload failed: ${uploadErr.message}` }
+
+        const { error: e3 } = await db.rpc('ai_set_token_image', {
+          p_token_hash: hash,
+          p_token_id:   tokenId,
+          p_image_path: dest,
+        })
+        if (e3) throw e3
+
+        token['imagePath'] = dest
+      }
+
+      return token
+    }
     default:
       throw { message: `TBT_NOT_FOUND: unknown tool ${name}` }
   }
@@ -923,6 +1064,14 @@ async function handleRest(
     const presetId = seg.split('/')[1]
     const body = await readBody()
     args = { preset_id: presetId, ...body }
+  }
+
+  // POST /v1/characters/{id}/place → place_character
+  else if (method === 'POST' && /^characters\/[^/]+\/place$/.test(seg)) {
+    toolName = 'place_character'
+    const characterId = seg.split('/')[1]
+    const body = await readBody()
+    args = { character_id: characterId, ...body }
   }
 
   else {

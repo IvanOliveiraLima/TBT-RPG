@@ -48,6 +48,7 @@ POST   /functions/v1/ai-gateway/v1/combat/combatants             → add_combata
 DELETE /functions/v1/ai-gateway/v1/combat/combatants/:id         → remove_combatant (escopo write)
 PATCH  /functions/v1/ai-gateway/v1/combat/combatants/:id/hp      → set_combatant_hp (escopo write)
 POST   /functions/v1/ai-gateway/v1/presets/:id/place             → place_preset     (escopo write)
+POST   /functions/v1/ai-gateway/v1/characters/:id/place          → place_character  (escopo write)
 ```
 
 ### Health
@@ -82,6 +83,7 @@ Não requer token. Resposta: `{"ok":true,"service":"ai-gateway"}`
 | `set_combatant_hp`  | `write` | Define o HP de um combatente (`combatant_id`, `current`; opcional: `max`) |
 | `list_presets`      | `read`  | Lista os presets de token da campanha (id, label, color, size, hasImage, defaultHp) |
 | `place_preset`      | `write` | Coloca um preset no mapa com a arte dele (`map_id`, `preset_id`, `x`, `y`). Cria o token e copia a imagem do preset |
+| `place_character`   | `write` | Coloca um personagem vinculado no mapa (`map_id`, `character_id`, `x`, `y`; opcional: `color`, `size`). Token vinculado, label = nome do personagem e retrato copiado para a imagem do token quando existe. Erro se o personagem já tiver token nesse mapa |
 
 > **Nota sobre auditoria:** cada operação de combate (write) gera **2 linhas de auditoria**:
 > uma de leitura (`read/get_combat`) e uma de escrita (`write/<op>`). Isso é intencional e
@@ -95,6 +97,15 @@ Não requer token. Resposta: `{"ok":true,"service":"ai-gateway"}`
 > 1 escrita opcional `set_token_image`. Cada token recebe uma cópia própria da imagem do preset
 > (`{campaignId}/tokens/{tokenId}.ext`) — apagar o token remove só a imagem dele, sem afetar o preset.
 > O token aparece no mapa em ~1s (realtime existente) para o mestre e em ~5s (poll) para os jogadores.
+>
+> **Nota sobre `place_character`:** gera **até 4 linhas de auditoria**: 1 leitura `get_character`,
+> 1 leitura `get_map` (checagem de duplicidade — a paleta da UI desabilita personagem já presente
+> no mapa, e a ferramenta espelha isso com erro `TBT_VALIDATION`), 1 escrita `create_token`,
+> 1 escrita opcional `set_token_image`. O retrato fica no bucket `character-images`
+> (`{ownerUserId}/{characterId}/character.ext`) e a imagem do token em `campaign-maps`
+> (`{campaignId}/tokens/{tokenId}.ext`); como a cópia de storage é intra-bucket, o handler faz
+> download + upload. Personagem sem retrato entra só com o nome, sem erro. Requer a RPC
+> `ai_get_character` (`supabase/sql/ai_agent_place_character.sql`).
 
 ## Deploy
 
