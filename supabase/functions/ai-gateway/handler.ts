@@ -292,6 +292,69 @@ const TOOLS = [
       required: ['token_id', 'image_base64'],
     },
   },
+  {
+    name: 'create_area',
+    description: 'Create a map area (spell/terrain template). shape is circle, square, line or cone. x/y is the centre (circle/square) or start point (line/cone); radius is the distance from x/y (for line/cone, the length) and must be > 0 and no larger than the map diagonal. x2/y2 (the tip) are required for line/cone and must be omitted for circle/square. color is an optional hex color (default #E0562D, the UI default). Coordinates must be inside the map bounds. Returns the created area. Requires write scope.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        map_id: { type: 'string', description: 'UUID of the target map' },
+        shape:  { type: 'string', enum: ['circle', 'square', 'line', 'cone'], description: 'Area shape' },
+        x:      { type: 'number', description: 'Centre/start X (Leaflet lng, 0=left edge)' },
+        y:      { type: 'number', description: 'Centre/start Y (Leaflet lat, 0=bottom edge)' },
+        radius: { type: 'number', description: 'Radius/length in map units (> 0, at most the map diagonal)' },
+        x2:     { type: 'number', description: 'Tip X (line/cone only, required for those shapes)' },
+        y2:     { type: 'number', description: 'Tip Y (line/cone only, required for those shapes)' },
+        color:  { type: 'string', description: 'Hex color e.g. #E0562D (optional)' },
+      },
+      required: ['map_id', 'shape', 'x', 'y', 'radius'],
+    },
+  },
+  {
+    name: 'update_area',
+    description: 'Update a map area (partial patch). Allowed patch keys: x, y, radius, x2, y2, color. The shape cannot be changed (delete and recreate instead), mirroring the UI. x2/y2 only apply to line/cone and cannot be cleared on those shapes. The merged geometry is revalidated against the map bounds. Returns the updated area. Requires write scope.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        area_id: { type: 'string', description: 'UUID of the area to update' },
+        patch: {
+          type: 'object',
+          description: 'Partial update. Allowed keys: x, y, radius, x2, y2, color',
+          properties: {
+            x:      { type: 'number' },
+            y:      { type: 'number' },
+            radius: { type: 'number' },
+            x2:     { type: 'number' },
+            y2:     { type: 'number' },
+            color:  { type: 'string' },
+          },
+        },
+      },
+      required: ['area_id', 'patch'],
+    },
+  },
+  {
+    name: 'delete_area',
+    description: 'Delete a single map area. Returns {deleted, id, mapId}. Requires write scope.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        area_id: { type: 'string', description: 'UUID of the area to delete' },
+      },
+      required: ['area_id'],
+    },
+  },
+  {
+    name: 'clear_areas',
+    description: 'Delete every area on a map (mirrors the UI clear-areas action). Returns {mapId, deletedCount}. Requires write scope.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        map_id: { type: 'string', description: 'UUID of the map whose areas are cleared' },
+      },
+      required: ['map_id'],
+    },
+  },
 ]
 
 // ── Tool → scope map (for audit log on rejection) ────────────────────────────
@@ -313,6 +376,10 @@ const TOOL_SCOPE: Record<string, string> = {
   place_preset:     'write',
   place_character:  'write',
   upload_token_image: 'write',
+  create_area:      'write',
+  update_area:      'write',
+  delete_area:      'write',
+  clear_areas:      'write',
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -392,6 +459,34 @@ async function removeTokenImage(
   } catch (e) {
     return { removed: false, error: e instanceof Error ? e.message : String(e) }
   }
+}
+
+
+// ── Map areas ─────────────────────────────────────────────────────────────────
+// Mirrors src/services/campaign-map-areas.ts: shape circle|square|line|cone,
+// x/y centre or start point, radius = distance (line/cone: length), x2/y2 tip
+// (line/cone only, null otherwise). The handler validates everything that does
+// not need the map row (shape, finite numbers, radius > 0, x2/y2 rules, hex
+// color); the RPCs revalidate all of it plus the map-bounds rules (coordinates
+// inside [0,width]×[0,height] like tokens, radius at most the map diagonal),
+// so a direct RPC call cannot bypass the checks either.
+
+const AREA_SHAPES = ['circle', 'square', 'line', 'cone'] as const
+type AreaShape = typeof AREA_SHAPES[number]
+
+function validateFiniteNumber(value: unknown, field: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw { message: `TBT_VALIDATION: ${field} must be a finite number` }
+  }
+  return value
+}
+
+function validateAreaRadius(value: unknown): number {
+  const radius = validateFiniteNumber(value, 'radius')
+  if (radius <= 0) {
+    throw { message: 'TBT_VALIDATION: radius must be > 0' }
+  }
+  return radius
 }
 
 // ── Token image upload ────────────────────────────────────────────────────────
@@ -1071,6 +1166,117 @@ async function callTool(
         ...(previousImageRemovalError ? { previousImageRemovalError } : {}),
       }
     }
+    // ── Map areas ──────────────────────────────────────────────────────────────
+    // create/update/delete/clear mirror campaign-map-areas.ts (including the
+    // UI's clearMapAreas). One audit line each (the RPC's ai_authorize).
+    case 'create_area': {
+      const mapId = args['map_id']
+      if (!mapId || typeof mapId !== 'string') {
+        throw { message: 'TBT_VALIDATION: map_id required' }
+      }
+      const shape = args['shape']
+      if (typeof shape !== 'string' || !(AREA_SHAPES as readonly string[]).includes(shape)) {
+        throw { message: 'TBT_VALIDATION: shape must be circle, square, line or cone' }
+      }
+      const x = validateFiniteNumber(args['x'], 'x')
+      const y = validateFiniteNumber(args['y'], 'y')
+      const radius = validateAreaRadius(args['radius'])
+      const needsTip = shape === 'line' || shape === 'cone'
+      let x2: number | null = null
+      let y2: number | null = null
+      if (needsTip) {
+        // Tip is part of the geometry for line/cone — never guess it.
+        x2 = validateFiniteNumber(args['x2'], 'x2')
+        y2 = validateFiniteNumber(args['y2'], 'y2')
+      } else if (
+        (args['x2'] !== undefined && args['x2'] !== null) ||
+        (args['y2'] !== undefined && args['y2'] !== null)
+      ) {
+        // Reject instead of silently dropping: a tip on circle/square means
+        // the caller modelled the shape wrong.
+        throw { message: `TBT_VALIDATION: x2/y2 only apply to line/cone, not ${shape}` }
+      }
+      const color = args['color']
+      if (color !== undefined && color !== null) validateHexColor(color, 'color')
+      const { data, error } = await db.rpc('ai_create_area', {
+        p_token_hash: hash,
+        p_map_id:     mapId,
+        p_shape:      shape as AreaShape,
+        p_x:          x,
+        p_y:          y,
+        p_radius:     radius,
+        p_x2:         x2,
+        p_y2:         y2,
+        p_color:      color ?? null,
+      })
+      if (error) throw error
+      return data
+    }
+    case 'update_area': {
+      const areaId = args['area_id']
+      if (!areaId || typeof areaId !== 'string') {
+        throw { message: 'TBT_VALIDATION: area_id required' }
+      }
+      const patch = args['patch']
+      if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+        throw { message: 'TBT_VALIDATION: patch must be an object' }
+      }
+      const patchObj = patch as Record<string, unknown>
+      const allowed = ['x', 'y', 'radius', 'x2', 'y2', 'color']
+      for (const key of Object.keys(patchObj)) {
+        if (!allowed.includes(key)) {
+          // shape included: the UI patch has no shape either — delete and
+          // recreate to change it.
+          throw { message: `TBT_VALIDATION: unknown patch field "${key}" (allowed: x, y, radius, x2, y2, color; shape cannot be changed)` }
+        }
+      }
+      if (Object.keys(patchObj).length === 0) {
+        throw { message: 'TBT_VALIDATION: patch must not be empty' }
+      }
+      for (const field of ['x', 'y'] as const) {
+        if (patchObj[field] !== undefined) validateFiniteNumber(patchObj[field], field)
+      }
+      if (patchObj['radius'] !== undefined) validateAreaRadius(patchObj['radius'])
+      // x2/y2 may be numbers; null is passed through so the RPC can reject
+      // clearing the tip of a line/cone (it knows the stored shape).
+      for (const field of ['x2', 'y2'] as const) {
+        if (patchObj[field] !== undefined && patchObj[field] !== null) {
+          validateFiniteNumber(patchObj[field], field)
+        }
+      }
+      if (patchObj['color'] !== undefined) validateHexColor(patchObj['color'], 'color')
+      const { data, error } = await db.rpc('ai_update_area', {
+        p_token_hash: hash,
+        p_area_id:    areaId,
+        p_patch:      patch,
+      })
+      if (error) throw error
+      return data
+    }
+    case 'delete_area': {
+      const areaId = args['area_id']
+      if (!areaId || typeof areaId !== 'string') {
+        throw { message: 'TBT_VALIDATION: area_id required' }
+      }
+      const { data, error } = await db.rpc('ai_delete_area', {
+        p_token_hash: hash,
+        p_area_id:    areaId,
+      })
+      if (error) throw error
+      return data
+    }
+    case 'clear_areas': {
+      const mapId = args['map_id']
+      if (!mapId || typeof mapId !== 'string') {
+        throw { message: 'TBT_VALIDATION: map_id required' }
+      }
+      const { data, error } = await db.rpc('ai_clear_areas', {
+        p_token_hash: hash,
+        p_map_id:     mapId,
+      })
+      if (error) throw error
+      return data
+    }
     default:
       throw { message: `TBT_NOT_FOUND: unknown tool ${name}` }
   }
@@ -1318,6 +1524,33 @@ async function handleRest(
     const characterId = seg.split('/')[1]
     const body = await readBody()
     args = { character_id: characterId, ...body }
+  }
+
+
+  // ── Map area REST routes ───────────────────────────────────────────────────
+  // POST /v1/maps/{id}/areas → create_area
+  else if (method === 'POST' && /^maps\/[^/]+\/areas$/.test(seg)) {
+    toolName = 'create_area'
+    const mapId = seg.split('/')[1]
+    args = { map_id: mapId, ...await readBody() }
+  }
+
+  // DELETE /v1/maps/{id}/areas → clear_areas
+  else if (method === 'DELETE' && /^maps\/[^/]+\/areas$/.test(seg)) {
+    toolName = 'clear_areas'
+    args = { map_id: seg.split('/')[1] }
+  }
+
+  // PATCH /v1/areas/{id} → update_area
+  else if (method === 'PATCH' && /^areas\/[^/]+$/.test(seg)) {
+    toolName = 'update_area'
+    args = { area_id: seg.split('/')[1], patch: await readBody() }
+  }
+
+  // DELETE /v1/areas/{id} → delete_area
+  else if (method === 'DELETE' && /^areas\/[^/]+$/.test(seg)) {
+    toolName = 'delete_area'
+    args = { area_id: seg.split('/')[1] }
   }
 
   else {
