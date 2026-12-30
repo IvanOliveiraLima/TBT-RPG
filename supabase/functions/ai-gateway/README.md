@@ -48,6 +48,12 @@ POST   /functions/v1/ai-gateway/v1/combat/combatants             → add_combata
 DELETE /functions/v1/ai-gateway/v1/combat/combatants/:id         → remove_combatant (escopo write)
 PATCH  /functions/v1/ai-gateway/v1/combat/combatants/:id/hp      → set_combatant_hp (escopo write)
 POST   /functions/v1/ai-gateway/v1/presets/:id/place             → place_preset     (escopo write)
+POST   /functions/v1/ai-gateway/v1/characters/:id/place          → place_character  (escopo write)
+POST   /functions/v1/ai-gateway/v1/tokens/:id/image              → upload_token_image (escopo write)
+POST   /functions/v1/ai-gateway/v1/maps/:id/areas                → create_area    (escopo write)
+PATCH  /functions/v1/ai-gateway/v1/areas/:id                     → update_area    (escopo write)
+DELETE /functions/v1/ai-gateway/v1/areas/:id                     → delete_area    (escopo write)
+DELETE /functions/v1/ai-gateway/v1/maps/:id/areas                → clear_areas    (escopo write)
 ```
 
 ### Health
@@ -70,7 +76,7 @@ Não requer token. Resposta: `{"ok":true,"service":"ai-gateway"}`
 | `create_token`      | `write` | Coloca um novo token no mapa (`map_id`, `x`, `y`; opcional: `label`, `color`, `size`, `character_id`) |
 | `move_token`        | `write` | Move token existente (`token_id`, `x`, `y`) |
 | `update_token`      | `write` | Atualiza atributos do token (`token_id`, `patch`: label/color/size/conditions/characterId/hpMax) |
-| `delete_token`      | `write` | Remove token do mapa (`token_id`) |
+| `delete_token`      | `write` | Remove token do mapa (`token_id`) e apaga a imagem dele do bucket `campaign-maps`; retorna `{deleted, id, imagePath, imageRemoved}` (+ `imageRemovalError` se a remoção falhar — o token já foi deletado, sem rollback) |
 | `publish_map`       | `write` | Publica ou esconde um mapa (`map_id`, `published: boolean`) — efeito imediato para todos os viewers |
 | `set_fog`           | `write` | Controla fog of war de um mapa (`map_id`; opcional: `enabled: boolean`, `reveal: "all"\|"none"`) |
 | `start_combat`      | `write` | Inicia o combate: ordena combatentes por iniciativa (decrescente), round=1, ativa o de maior iniciativa |
@@ -82,6 +88,12 @@ Não requer token. Resposta: `{"ok":true,"service":"ai-gateway"}`
 | `set_combatant_hp`  | `write` | Define o HP de um combatente (`combatant_id`, `current`; opcional: `max`) |
 | `list_presets`      | `read`  | Lista os presets de token da campanha (id, label, color, size, hasImage, defaultHp) |
 | `place_preset`      | `write` | Coloca um preset no mapa com a arte dele (`map_id`, `preset_id`, `x`, `y`). Cria o token e copia a imagem do preset |
+| `place_character`   | `write` | Coloca um personagem vinculado no mapa (`map_id`, `character_id`, `x`, `y`; opcional: `color`, `size`). Token vinculado, label = nome do personagem e retrato copiado para a imagem do token quando existe. Erro se o personagem já tiver token nesse mapa |
+| `upload_token_image` | `write` | Sobe uma imagem para um token existente (`token_id`, `image_base64`; `content_type` quando base64 puro). Aceita data URL (`data:image/png;base64,...`) ou base64 puro + `content_type` (`image/png`, `image/jpeg`, `image/webp`); URL externa não é aceita. Limite de **2 MiB** decodificados e magic bytes conferidos contra o tipo declarado. Substitui a imagem atual removendo o objeto antigo quando a extensão muda; retorna `{id, imagePath, previousImagePath, previousImageRemoved}` (+ `previousImageRemovalError` se a remoção do antigo falhar) |
+| `create_area` | `write` | Cria uma área no mapa (`map_id`, `shape`: `circle`/`square`/`line`/`cone`, `x`, `y`, `radius`; `x2`/`y2` obrigatórios em line/cone e proibidos em circle/square; `color` hex opcional, default `#E0562D` da UI). Coordenadas dentro dos limites do mapa e `radius` > 0 até a diagonal do mapa. Retorna a área criada |
+| `update_area` | `write` | Atualiza uma área (`area_id`, `patch`: x/y/radius/x2/y2/color). Shape não muda (como na UI — apagar e recriar); a geometria final é revalidada inteira. Retorna a área atualizada |
+| `delete_area` | `write` | Apaga uma área (`area_id`); retorna `{deleted, id, mapId}` |
+| `clear_areas` | `write` | Apaga todas as áreas de um mapa (`map_id`), espelhando o clear da UI; retorna `{mapId, deletedCount}` |
 
 > **Nota sobre auditoria:** cada operação de combate (write) gera **2 linhas de auditoria**:
 > uma de leitura (`read/get_combat`) e uma de escrita (`write/<op>`). Isso é intencional e
@@ -95,6 +107,37 @@ Não requer token. Resposta: `{"ok":true,"service":"ai-gateway"}`
 > 1 escrita opcional `set_token_image`. Cada token recebe uma cópia própria da imagem do preset
 > (`{campaignId}/tokens/{tokenId}.ext`) — apagar o token remove só a imagem dele, sem afetar o preset.
 > O token aparece no mapa em ~1s (realtime existente) para o mestre e em ~5s (poll) para os jogadores.
+>
+> **Nota sobre `place_character`:** gera **até 4 linhas de auditoria**: 1 leitura `get_character`,
+> 1 leitura `get_map` (checagem de duplicidade — a paleta da UI desabilita personagem já presente
+> no mapa, e a ferramenta espelha isso com erro `TBT_VALIDATION`), 1 escrita `create_token`,
+> 1 escrita opcional `set_token_image`. O retrato fica no bucket `character-images`
+> (`{ownerUserId}/{characterId}/character.ext`) e a imagem do token em `campaign-maps`
+> (`{campaignId}/tokens/{tokenId}.ext`); como a cópia de storage é intra-bucket, o handler faz
+> download + upload. Personagem sem retrato entra só com o nome, sem erro. Requer a RPC
+> `ai_get_character` (`supabase/sql/ai_agent_place_character.sql`).
+
+> **Nota sobre `upload_token_image`:** gera **2 linhas de auditoria** de escrita:
+> `upload_token_image` (pré-checagem `ai_get_token_for_image`, que exige escopo write e
+> valida a campanha **antes** de qualquer escrita no Storage) e `set_token_image`.
+> O limite de 2 MiB é bem menor que os 10 MB da UI de propósito: imagem de token é
+> exibida numa célula da grade, o bucket é gratuito e o payload base64 (~2,7 MB de
+> texto) precisa caber numa chamada MCP. A imagem vai para o mesmo path da UI
+> (`{campaignId}/tokens/{tokenId}.ext`); trocar a extensão remove o objeto antigo e
+> falha no `ai_set_token_image` após o upload remove o objeto novo — sem órfãos.
+> Requer as RPCs de `supabase/sql/ai_agent_upload_token_image.sql`.
+>
+> **Nota sobre áreas:** `create_area`/`update_area`/`delete_area`/`clear_areas`
+> espelham `src/services/campaign-map-areas.ts` (inclusive o `clearMapAreas`).
+> Validação em duas camadas: o handler rejeita shape inválido, números não
+> finitos, `radius <= 0`, `x2`/`y2` fora da regra do shape (obrigatórios em
+> line/cone, proibidos em circle/square — erro explícito em vez de descartar
+> em silêncio) e cor não-hex; as RPCs repetem tudo e somam os limites do mapa
+> (coordenadas em `[0,width]×[0,height]`, como os tokens; `radius` no máximo a
+> diagonal do mapa). `update_area` é patch parcial sem shape e revalida a
+> geometria final; limpar a ponta (`x2: null`) de line/cone é rejeitado.
+> Uma linha de auditoria por operação. Requer as RPCs de
+> `supabase/sql/ai_agent_map_areas.sql`.
 
 ## Deploy
 
@@ -212,6 +255,12 @@ curl -X POST $BASE/v1/presets/<preset_id>/place \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"map_id":"<uuid>","x":300,"y":250}'
+
+# Subir imagem para um token existente (data URL ou base64 puro + content_type)
+curl -X POST $BASE/v1/tokens/<token_id>/image \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"image_base64":"data:image/png;base64,iVBORw0KGgo..."}'
 ```
 
 ## Configuração de cliente MCP (exemplo genérico)

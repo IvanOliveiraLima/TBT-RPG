@@ -299,11 +299,12 @@ GRANT EXECUTE ON FUNCTION ai_update_token(text, uuid, jsonb) TO service_role;
 
 -- 2d. ai_delete_token — remove um token do mapa
 --
--- NOTA: esta RPC não remove o objeto de imagem do Storage.
--- Tokens criados pelo agente não têm imagem (upload não faz parte da API do agente),
--- portanto deletes pelo agente são sempre limpos. Se um token recebeu imagem via UI
--- depois de criado pelo agente, o objeto órfão pode ser limpo manualmente ou por varredura
--- periódica (deleteCampaign já varre 'tokens/' no bucket).
+-- NOTA: esta RPC deleta a linha e devolve o imagePath do token (null se não
+-- tinha imagem); quem remove o objeto do Storage é o handler do gateway
+-- (storage.remove no bucket campaign-maps), porque SQL não apaga objeto do
+-- bucket. Tokens do agente podem ter imagem desde place_preset/place_character
+-- (cópia por token em {campaignId}/tokens/{tokenId}.{ext}), então sem essa
+-- remoção cada delete vazaria um objeto órfão no bucket.
 CREATE OR REPLACE FUNCTION ai_delete_token(
   p_token_hash text,
   p_token_id   uuid
@@ -330,7 +331,11 @@ BEGIN
   -- Deletar
   DELETE FROM campaign_map_tokens WHERE id = p_token_id;
 
-  RETURN jsonb_build_object('deleted', true, 'id', p_token_id);
+  RETURN jsonb_build_object(
+    'deleted', true,
+    'id', p_token_id,
+    'imagePath', v_tok.image_path
+  );
 END; $$;
 
 REVOKE ALL ON FUNCTION ai_delete_token(text, uuid) FROM PUBLIC;

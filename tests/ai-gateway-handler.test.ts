@@ -17,6 +17,10 @@ function makeDb(overrides?: Partial<DbClient>): DbClient {
     storage: {
       from: vi.fn().mockReturnValue({
         copy: vi.fn().mockResolvedValue({ error: null }),
+        list: vi.fn().mockResolvedValue({ data: [], error: null }),
+        download: vi.fn().mockResolvedValue({ data: null, error: null }),
+        upload: vi.fn().mockResolvedValue({ error: null }),
+        remove: vi.fn().mockResolvedValue({ error: null }),
       }),
     },
     ...overrides,
@@ -175,7 +179,7 @@ describe('POST /mcp — JSON-RPC methods', () => {
     expect(body.result).toEqual({})
   })
 
-  it('tools/list returns all 20 tools (6 read + 14 write)', async () => {
+  it('tools/list returns all 26 tools (6 read + 20 write)', async () => {
     const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
       JSON.stringify({ jsonrpc: '2.0', method: 'tools/list', id: 3 }),
     )
@@ -207,7 +211,14 @@ describe('POST /mcp — JSON-RPC methods', () => {
     // preset tools (Fatia 4)
     expect(names).toContain('list_presets')
     expect(names).toContain('place_preset')
-    expect(names).toHaveLength(20)
+    expect(names).toContain('place_character')
+    expect(names).toContain('upload_token_image')
+    // map area write tools
+    expect(names).toContain('create_area')
+    expect(names).toContain('update_area')
+    expect(names).toContain('delete_area')
+    expect(names).toContain('clear_areas')
+    expect(names).toHaveLength(26)
   })
 
   it('tools/call get_campaign calls ai_get_campaign RPC', async () => {
@@ -1134,3 +1145,754 @@ describe('place_preset tool', () => {
     expect(body.error.code).toBe(403)
   })
 })
+
+describe('place_character tool', () => {
+  const CHARACTER = {
+    characterId: 'char-1',
+    campaignId: 'camp-1',
+    characterName: 'Erebus',
+    summary: 'Aasimar — Bruxo 6',
+    ownerUserId: 'user-9',
+  }
+  const EMPTY_MAP = { tokens: [], areas: [], markers: [] }
+  const TOKEN_RESULT = { id: 'tok-new', label: 'Erebus', characterId: 'char-1', color: '#C0392B', size: 1 }
+
+  function placeCharacterReq(args: Record<string, unknown>): Request {
+    return makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'place_character', arguments: args }, id: 2 }),
+    )
+  }
+
+  it('orchestrates get_character → get_map → portrait download → create_token → upload → set_token_image', async () => {
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: CHARACTER,    error: null } as RpcResult) // ai_get_character
+      .mockResolvedValueOnce({ data: EMPTY_MAP,    error: null } as RpcResult) // ai_get_map
+      .mockResolvedValueOnce({ data: { ...TOKEN_RESULT }, error: null } as RpcResult) // ai_create_token
+      .mockResolvedValueOnce({ data: { id: 'tok-new', imagePath: 'camp-1/tokens/tok-new.webp' }, error: null } as RpcResult) // ai_set_token_image
+    const portraitBlob = new Blob(['fake-image'], { type: 'image/webp' })
+    const mockList = vi.fn().mockResolvedValue({
+      data: [{ name: 'symbol.png' }, { name: 'character.webp' }],
+      error: null,
+    })
+    const mockDownload = vi.fn().mockResolvedValue({ data: portraitBlob, error: null })
+    const mockUpload = vi.fn().mockResolvedValue({ error: null })
+    const buckets: Record<string, unknown> = {
+      'character-images': { list: mockList, download: mockDownload },
+      'campaign-maps': { upload: mockUpload },
+    }
+    const db = makeDb({
+      rpc: mockRpc,
+      storage: { from: vi.fn((bucket: string) => buckets[bucket]) },
+    })
+    const res = await handleRequest(
+      placeCharacterReq({ map_id: 'map-1', character_id: 'char-1', x: 100, y: 200 }),
+      db,
+    )
+    expect(res.status).toBe(200)
+    const body = await res.json() as { result: { content: Array<{ text: string }> } }
+    const token = JSON.parse(body.result.content[0].text) as Record<string, unknown>
+    expect(token['imagePath']).toBe('camp-1/tokens/tok-new.webp')
+
+    expect(mockRpc).toHaveBeenNthCalledWith(1, 'ai_get_character', expect.objectContaining({ p_character_id: 'char-1' }))
+    expect(mockRpc).toHaveBeenNthCalledWith(2, 'ai_get_map', expect.objectContaining({ p_map_id: 'map-1' }))
+    // Portrait lookup uses the character owner's folder; only character.* counts
+    expect(mockList).toHaveBeenCalledWith('user-9/char-1')
+    expect(mockDownload).toHaveBeenCalledWith('user-9/char-1/character.webp')
+    // Token is linked and labelled with the character's name
+    expect(mockRpc).toHaveBeenNthCalledWith(3, 'ai_create_token', expect.objectContaining({
+      p_map_id: 'map-1', p_x: 100, p_y: 200, p_label: 'Erebus', p_character_id: 'char-1',
+    }))
+    expect(mockUpload).toHaveBeenCalledWith(
+      'camp-1/tokens/tok-new.webp',
+      portraitBlob,
+      expect.objectContaining({ contentType: 'image/webp', upsert: true }),
+    )
+    expect(mockRpc).toHaveBeenNthCalledWith(4, 'ai_set_token_image', expect.objectContaining({
+      p_token_id: 'tok-new', p_image_path: 'camp-1/tokens/tok-new.webp',
+    }))
+  })
+
+  it('places a name-only token when the character has no portrait', async () => {
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: CHARACTER,    error: null } as RpcResult) // ai_get_character
+      .mockResolvedValueOnce({ data: EMPTY_MAP,    error: null } as RpcResult) // ai_get_map
+      .mockResolvedValueOnce({ data: { ...TOKEN_RESULT }, error: null } as RpcResult) // ai_create_token
+    const mockDownload = vi.fn()
+    const mockUpload = vi.fn()
+    const buckets: Record<string, unknown> = {
+      'character-images': {
+        list: vi.fn().mockResolvedValue({ data: [{ name: 'symbol.png' }], error: null }),
+        download: mockDownload,
+      },
+      'campaign-maps': { upload: mockUpload },
+    }
+    const db = makeDb({
+      rpc: mockRpc,
+      storage: { from: vi.fn((bucket: string) => buckets[bucket]) },
+    })
+    const res = await handleRequest(
+      placeCharacterReq({ map_id: 'map-1', character_id: 'char-1', x: 0, y: 0, color: '#2c6830', size: 2 }),
+      db,
+    )
+    expect(res.status).toBe(200)
+    const body = await res.json() as { result: { content: Array<{ text: string }> } }
+    const token = JSON.parse(body.result.content[0].text) as Record<string, unknown>
+    expect(token['label']).toBe('Erebus')
+    expect(token['imagePath']).toBeUndefined()
+    expect(mockDownload).not.toHaveBeenCalled()
+    expect(mockUpload).not.toHaveBeenCalled()
+    // 3 RPC calls: get_character + get_map + create_token (no set_token_image)
+    expect(mockRpc).toHaveBeenCalledTimes(3)
+    expect(mockRpc).toHaveBeenNthCalledWith(3, 'ai_create_token', expect.objectContaining({
+      p_label: 'Erebus', p_character_id: 'char-1', p_color: '#2c6830', p_size: 2,
+    }))
+  })
+
+  it('propagates TBT_NOT_FOUND when the character is not linked to the campaign', async () => {
+    const mockRpc = vi.fn().mockResolvedValueOnce({
+      data: null,
+      error: { message: 'TBT_NOT_FOUND: character not linked to this campaign' },
+    } as RpcResult)
+    const res = await handleRequest(
+      placeCharacterReq({ map_id: 'map-1', character_id: 'char-other', x: 0, y: 0 }),
+      makeDb({ rpc: mockRpc }),
+    )
+    expect(res.status).toBe(200)
+    const body = await res.json() as { error: { code: number; message: string } }
+    expect(body.error.code).toBe(404)
+    expect(body.error.message).toContain('not linked')
+    expect(mockRpc).not.toHaveBeenCalledWith('ai_create_token', expect.anything())
+  })
+
+  it('rejects with TBT_VALIDATION when the character already has a token on the map', async () => {
+    const mapWithCharacter = { tokens: [{ id: 'tok-existing', label: 'Erebus', characterId: 'char-1' }] }
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: CHARACTER,        error: null } as RpcResult) // ai_get_character
+      .mockResolvedValueOnce({ data: mapWithCharacter, error: null } as RpcResult) // ai_get_map
+    const res = await handleRequest(
+      placeCharacterReq({ map_id: 'map-1', character_id: 'char-1', x: 0, y: 0 }),
+      makeDb({ rpc: mockRpc }),
+    )
+    expect(res.status).toBe(200)
+    const body = await res.json() as { error: { code: number; message: string } }
+    expect(body.error.code).toBe(400)
+    expect(body.error.message).toContain('already has a token')
+    expect(body.error.message).toContain('tok-existing')
+    // No token created (the extra RPC is the rejected-call audit line)
+    expect(mockRpc).not.toHaveBeenCalledWith('ai_create_token', expect.anything())
+  })
+
+  it('validates args before any RPC: missing ids, non-number position, bad color, bad size', async () => {
+    const cases: Array<Record<string, unknown>> = [
+      { character_id: 'char-1', x: 0, y: 0 },
+      { map_id: 'map-1', x: 0, y: 0 },
+      { map_id: 'map-1', character_id: 'char-1', x: 'bad', y: 0 },
+      { map_id: 'map-1', character_id: 'char-1', x: 0, y: 0, color: 'not-a-color' },
+      { map_id: 'map-1', character_id: 'char-1', x: 0, y: 0, size: 6 },
+      { map_id: 'map-1', character_id: 'char-1', x: 0, y: 0, size: 1.5 },
+    ]
+    for (const args of cases) {
+      const mockRpc = vi.fn()
+      const res = await handleRequest(placeCharacterReq(args), makeDb({ rpc: mockRpc }))
+      expect(res.status).toBe(200)
+      const body = await res.json() as { error: { code: number } }
+      expect(body.error.code).toBe(400)
+      expect(mockRpc).not.toHaveBeenCalledWith('ai_get_character', expect.anything())
+    }
+  })
+
+  it('REST POST /v1/characters/:id/place calls place_character', async () => {
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: CHARACTER,    error: null } as RpcResult) // ai_get_character
+      .mockResolvedValueOnce({ data: EMPTY_MAP,    error: null } as RpcResult) // ai_get_map
+      .mockResolvedValueOnce({ data: { ...TOKEN_RESULT }, error: null } as RpcResult) // ai_create_token
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/v1/characters/char-1/place', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ map_id: 'map-1', x: 10, y: 20 }),
+    )
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    expect(mockRpc).toHaveBeenCalledWith('ai_get_character', expect.objectContaining({ p_character_id: 'char-1' }))
+    expect(mockRpc).toHaveBeenCalledWith('ai_create_token', expect.objectContaining({
+      p_map_id: 'map-1', p_label: 'Erebus', p_character_id: 'char-1',
+    }))
+  })
+})
+
+describe('delete_token image cleanup', () => {
+  function deleteTokenReq(tokenId = 'tok-1'): Request {
+    return makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'delete_token', arguments: { token_id: tokenId } }, id: 9 }),
+    )
+  }
+
+  it('removes the token image from campaign-maps and reports imageRemoved', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({
+      data: { deleted: true, id: 'tok-1', imagePath: 'camp-1/tokens/tok-1.png' }, error: null,
+    } as RpcResult)
+    const mockRemove = vi.fn().mockResolvedValue({ error: null })
+    const mockFrom = vi.fn().mockReturnValue({ remove: mockRemove })
+    const res = await handleRequest(deleteTokenReq(), makeDb({ rpc: mockRpc, storage: { from: mockFrom } }))
+    expect(res.status).toBe(200)
+    const body = await res.json() as { result: { content: Array<{ text: string }> } }
+    const result = JSON.parse(body.result.content[0].text) as Record<string, unknown>
+    expect(result).toMatchObject({
+      deleted: true, id: 'tok-1', imagePath: 'camp-1/tokens/tok-1.png', imageRemoved: true,
+    })
+    expect(result.imageRemovalError).toBeUndefined()
+    expect(mockFrom).toHaveBeenCalledWith('campaign-maps')
+    expect(mockRemove).toHaveBeenCalledWith(['camp-1/tokens/tok-1.png'])
+  })
+
+  it('token without image: no storage call, imageRemoved false without error', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({
+      data: { deleted: true, id: 'tok-1', imagePath: null }, error: null,
+    } as RpcResult)
+    const mockFrom = vi.fn()
+    const res = await handleRequest(deleteTokenReq(), makeDb({ rpc: mockRpc, storage: { from: mockFrom } }))
+    expect(res.status).toBe(200)
+    const body = await res.json() as { result: { content: Array<{ text: string }> } }
+    const result = JSON.parse(body.result.content[0].text) as Record<string, unknown>
+    expect(result).toMatchObject({ deleted: true, id: 'tok-1', imagePath: null, imageRemoved: false })
+    expect(result.imageRemovalError).toBeUndefined()
+    expect(mockFrom).not.toHaveBeenCalled()
+  })
+
+  it('removal failure: token stays deleted, failure is reported not hidden', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({
+      data: { deleted: true, id: 'tok-1', imagePath: 'camp-1/tokens/tok-1.png' }, error: null,
+    } as RpcResult)
+    const mockRemove = vi.fn().mockResolvedValue({ error: { message: 'storage unavailable' } })
+    const db = makeDb({ rpc: mockRpc, storage: { from: vi.fn().mockReturnValue({ remove: mockRemove }) } })
+    const res = await handleRequest(deleteTokenReq(), db)
+    expect(res.status).toBe(200)
+    const body = await res.json() as { result: { content: Array<{ text: string }> } }
+    const result = JSON.parse(body.result.content[0].text) as Record<string, unknown>
+    expect(result).toMatchObject({
+      deleted: true, id: 'tok-1', imagePath: 'camp-1/tokens/tok-1.png',
+      imageRemoved: false, imageRemovalError: 'storage unavailable',
+    })
+  })
+
+  it('RPC errors propagate unchanged and storage is not touched', async () => {
+    for (const message of ['TBT_NOT_FOUND: token not found', 'TBT_FORBIDDEN: token not in this campaign']) {
+      const mockRpc = vi.fn().mockResolvedValue({ data: null, error: { message } } as RpcResult)
+      const mockFrom = vi.fn()
+      const res = await handleRequest(deleteTokenReq(), makeDb({ rpc: mockRpc, storage: { from: mockFrom } }))
+      expect(res.status).toBe(200)
+      const body = await res.json() as { error: { code: number; message: string } }
+      expect(body.error.message).toContain(message)
+      expect(mockFrom).not.toHaveBeenCalled()
+    }
+  })
+
+  it('place_preset: copied image is removed if ai_set_token_image fails', async () => {
+    const preset = {
+      id: 'pr-1', campaignId: 'camp-1', label: 'Goblin', color: '#c0392b',
+      size: 1, imagePath: 'camp-1/presets/pr-1.png', defaultHp: 7,
+    }
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: preset, error: null } as RpcResult) // ai_get_preset
+      .mockResolvedValueOnce({ data: { tokens: [] }, error: null } as RpcResult) // ai_get_map
+      .mockResolvedValueOnce({ data: { id: 'tok-new', label: 'Goblin' }, error: null } as RpcResult) // ai_create_token
+      .mockResolvedValueOnce({ data: null, error: { message: 'TBT_INTERNAL: boom' } } as RpcResult) // ai_set_token_image
+    const mockRemove = vi.fn().mockResolvedValue({ error: null })
+    const bucket = {
+      copy: vi.fn().mockResolvedValue({ error: null }),
+      remove: mockRemove,
+    }
+    const db = makeDb({ rpc: mockRpc, storage: { from: vi.fn().mockReturnValue(bucket) } })
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'place_preset', arguments: { map_id: 'map-1', preset_id: 'pr-1', x: 0, y: 0 } }, id: 10 }),
+    )
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    const body = await res.json() as { error: { message: string } }
+    expect(body.error.message).toContain('boom')
+    expect(mockRemove).toHaveBeenCalledWith(['camp-1/tokens/tok-new.png'])
+  })
+})
+
+describe('upload_token_image tool', () => {
+  const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01])
+  const JPG_BYTES = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46])
+  const WEBP_BYTES = new Uint8Array([
+    0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50,
+  ])
+  const b64 = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64')
+  const PNG_B64 = b64(PNG_BYTES)
+
+  function uploadReq(args: Record<string, unknown>): Request {
+    return makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'upload_token_image', arguments: args }, id: 11 }),
+    )
+  }
+
+  function bucketMocks() {
+    const upload = vi.fn().mockResolvedValue({ error: null })
+    const remove = vi.fn().mockResolvedValue({ error: null })
+    const from = vi.fn().mockReturnValue({ upload, remove })
+    return { upload, remove, from }
+  }
+
+  function rpcOk(previousImagePath: string | null = null) {
+    return vi.fn()
+      .mockResolvedValueOnce({
+        data: { id: 'tok-1', mapId: 'map-1', campaignId: 'camp-1', imagePath: previousImagePath },
+        error: null,
+      } as RpcResult) // ai_get_token_for_image
+      .mockResolvedValueOnce({
+        data: {
+          id: 'tok-1', imagePath: 'camp-1/tokens/tok-1.png',
+          previousImagePath, campaignId: 'camp-1',
+        },
+        error: null,
+      } as RpcResult) // ai_set_token_image
+  }
+
+  async function resultOf(res: Response): Promise<Record<string, unknown>> {
+    const body = await res.json() as { result: { content: Array<{ text: string }> } }
+    return JSON.parse(body.result.content[0].text) as Record<string, unknown>
+  }
+
+  it('uploads a raw base64 PNG, sets the image and reports no previous image', async () => {
+    const mockRpc = rpcOk()
+    const { upload, remove, from } = bucketMocks()
+    const res = await handleRequest(
+      uploadReq({ token_id: 'tok-1', image_base64: PNG_B64, content_type: 'image/png' }),
+      makeDb({ rpc: mockRpc, storage: { from } }),
+    )
+    expect(res.status).toBe(200)
+    expect(await resultOf(res)).toMatchObject({
+      id: 'tok-1', imagePath: 'camp-1/tokens/tok-1.png',
+      previousImagePath: null, previousImageRemoved: false,
+    })
+    expect(mockRpc).toHaveBeenNthCalledWith(1, 'ai_get_token_for_image',
+      expect.objectContaining({ p_token_id: 'tok-1' }))
+    expect(from).toHaveBeenCalledWith('campaign-maps')
+    expect(upload).toHaveBeenCalledWith('camp-1/tokens/tok-1.png', expect.any(Blob),
+      { contentType: 'image/png', upsert: true })
+    const blob = upload.mock.calls[0][1] as Blob
+    expect(blob.type).toBe('image/png')
+    expect(blob.size).toBe(PNG_BYTES.length)
+    expect(mockRpc).toHaveBeenNthCalledWith(2, 'ai_set_token_image',
+      expect.objectContaining({ p_token_id: 'tok-1', p_image_path: 'camp-1/tokens/tok-1.png' }))
+    expect(remove).not.toHaveBeenCalled()
+  })
+
+  it('accepts a data URL without content_type (jpeg and webp extensions)', async () => {
+    for (const [bytes, mime, ext] of [
+      [JPG_BYTES, 'image/jpeg', 'jpg'],
+      [WEBP_BYTES, 'image/webp', 'webp'],
+    ] as const) {
+      const mockRpc = vi.fn()
+        .mockResolvedValueOnce({
+          data: { id: 'tok-1', mapId: 'map-1', campaignId: 'camp-1', imagePath: null }, error: null,
+        } as RpcResult)
+        .mockResolvedValueOnce({
+          data: { id: 'tok-1', imagePath: `camp-1/tokens/tok-1.${ext}`, previousImagePath: null, campaignId: 'camp-1' },
+          error: null,
+        } as RpcResult)
+      const { upload, from } = bucketMocks()
+      const res = await handleRequest(
+        uploadReq({ token_id: 'tok-1', image_base64: `data:${mime};base64,${b64(bytes)}` }),
+        makeDb({ rpc: mockRpc, storage: { from } }),
+      )
+      expect(res.status).toBe(200)
+      expect(await resultOf(res)).toMatchObject({ imagePath: `camp-1/tokens/tok-1.${ext}` })
+      expect(upload).toHaveBeenCalledWith(`camp-1/tokens/tok-1.${ext}`, expect.any(Blob),
+        { contentType: mime, upsert: true })
+    }
+  })
+
+  it('rejects invalid input before any RPC or storage call', async () => {
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [{ image_base64: PNG_B64, content_type: 'image/png' }, 'token_id required'],
+      [{ token_id: 'tok-1', content_type: 'image/png' }, 'image_base64 required'],
+      [{ token_id: 'tok-1', image_base64: '', content_type: 'image/png' }, 'image_base64 required'],
+      [{ token_id: 'tok-1', image_base64: PNG_B64 }, 'content_type required'],
+      [{ token_id: 'tok-1', image_base64: PNG_B64, content_type: 'image/gif' }, 'content_type must be'],
+      [{ token_id: 'tok-1', image_base64: `data:image/gif;base64,${PNG_B64}` }, 'image type must be'],
+      [{ token_id: 'tok-1', image_base64: `data:image/png,${PNG_B64}` }, 'must be base64-encoded'],
+      [{ token_id: 'tok-1', image_base64: `data:image/png;base64,${PNG_B64}`, content_type: 'image/jpeg' }, 'does not match'],
+      [{ token_id: 'tok-1', image_base64: '!!!not-base64!!!', content_type: 'image/png' }, 'not valid base64'],
+      [{ token_id: 'tok-1', image_base64: 'https://example.com/token.png', content_type: 'image/png' }, 'not valid base64'],
+    ]
+    for (const [args, message] of cases) {
+      const mockRpc = vi.fn()
+      const { from } = bucketMocks()
+      const res = await handleRequest(uploadReq(args), makeDb({ rpc: mockRpc, storage: { from } }))
+      expect(res.status).toBe(200)
+      const body = await res.json() as { error: { code: number; message: string } }
+      expect(body.error.code).toBe(400)
+      expect(body.error.message).toContain('TBT_VALIDATION')
+      expect(body.error.message).toContain(message)
+      expect(mockRpc).not.toHaveBeenCalledWith('ai_get_token_for_image', expect.anything())
+      expect(from).not.toHaveBeenCalled()
+    }
+  })
+
+  it('rejects magic bytes that do not match the declared type', async () => {
+    const cases: Array<[Record<string, unknown>, string]> = [
+      // PNG bytes declared as jpeg
+      [{ token_id: 'tok-1', image_base64: PNG_B64, content_type: 'image/jpeg' }, 'bytes are image/png'],
+      // Not an image at all
+      [{ token_id: 'tok-1', image_base64: b64(new TextEncoder().encode('hello world!')), content_type: 'image/png' }, 'do not match'],
+    ]
+    for (const [args, message] of cases) {
+      const mockRpc = vi.fn()
+      const { from } = bucketMocks()
+      const res = await handleRequest(uploadReq(args), makeDb({ rpc: mockRpc, storage: { from } }))
+      const body = await res.json() as { error: { code: number; message: string } }
+      expect(body.error.code).toBe(400)
+      expect(body.error.message).toContain(message)
+      expect(from).not.toHaveBeenCalled()
+    }
+  })
+
+  it('rejects images above the 2 MiB decoded limit', async () => {
+    const big = new Uint8Array(2 * 1024 * 1024 + 1)
+    big.set(PNG_BYTES)
+    const mockRpc = vi.fn()
+    const { from } = bucketMocks()
+    const res = await handleRequest(
+      uploadReq({ token_id: 'tok-1', image_base64: b64(big), content_type: 'image/png' }),
+      makeDb({ rpc: mockRpc, storage: { from } }),
+    )
+    const body = await res.json() as { error: { code: number; message: string } }
+    expect(body.error.code).toBe(400)
+    expect(body.error.message).toContain('2 MiB')
+    expect(from).not.toHaveBeenCalled()
+  })
+
+  it('replacing with a different extension removes the previous object', async () => {
+    const mockRpc = rpcOk('camp-1/tokens/tok-1.jpg')
+    const { remove, from } = bucketMocks()
+    const res = await handleRequest(
+      uploadReq({ token_id: 'tok-1', image_base64: PNG_B64, content_type: 'image/png' }),
+      makeDb({ rpc: mockRpc, storage: { from } }),
+    )
+    expect(await resultOf(res)).toMatchObject({
+      id: 'tok-1', imagePath: 'camp-1/tokens/tok-1.png',
+      previousImagePath: 'camp-1/tokens/tok-1.jpg', previousImageRemoved: true,
+    })
+    expect(remove).toHaveBeenCalledWith(['camp-1/tokens/tok-1.jpg'])
+  })
+
+  it('previous removal failure is reported, not hidden', async () => {
+    const mockRpc = rpcOk('camp-1/tokens/tok-1.jpg')
+    const { remove, from } = bucketMocks()
+    remove.mockResolvedValue({ error: { message: 'storage unavailable' } })
+    const res = await handleRequest(
+      uploadReq({ token_id: 'tok-1', image_base64: PNG_B64, content_type: 'image/png' }),
+      makeDb({ rpc: mockRpc, storage: { from } }),
+    )
+    expect(await resultOf(res)).toMatchObject({
+      imagePath: 'camp-1/tokens/tok-1.png',
+      previousImagePath: 'camp-1/tokens/tok-1.jpg',
+      previousImageRemoved: false,
+      previousImageRemovalError: 'storage unavailable',
+    })
+  })
+
+  it('same-extension replacement overwrites in place and removes nothing', async () => {
+    const mockRpc = rpcOk('camp-1/tokens/tok-1.png')
+    const { upload, remove, from } = bucketMocks()
+    const res = await handleRequest(
+      uploadReq({ token_id: 'tok-1', image_base64: PNG_B64, content_type: 'image/png' }),
+      makeDb({ rpc: mockRpc, storage: { from } }),
+    )
+    expect(await resultOf(res)).toMatchObject({
+      imagePath: 'camp-1/tokens/tok-1.png',
+      previousImagePath: 'camp-1/tokens/tok-1.png', previousImageRemoved: false,
+    })
+    expect(upload).toHaveBeenCalledWith('camp-1/tokens/tok-1.png', expect.any(Blob),
+      { contentType: 'image/png', upsert: true })
+    expect(remove).not.toHaveBeenCalled()
+  })
+
+  it('ai_set_token_image failure removes the newly uploaded object', async () => {
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({
+        data: { id: 'tok-1', mapId: 'map-1', campaignId: 'camp-1', imagePath: null }, error: null,
+      } as RpcResult)
+      .mockResolvedValueOnce({ data: null, error: { message: 'TBT_INTERNAL: boom' } } as RpcResult)
+    const { remove, from } = bucketMocks()
+    const res = await handleRequest(
+      uploadReq({ token_id: 'tok-1', image_base64: PNG_B64, content_type: 'image/png' }),
+      makeDb({ rpc: mockRpc, storage: { from } }),
+    )
+    const body = await res.json() as { error: { message: string } }
+    expect(body.error.message).toContain('boom')
+    expect(remove).toHaveBeenCalledWith(['camp-1/tokens/tok-1.png'])
+  })
+
+  it('invalid token (not found / other campaign / read-only) never reaches storage', async () => {
+    for (const message of [
+      'TBT_NOT_FOUND: token not found',
+      'TBT_FORBIDDEN: token not in this campaign',
+      'TBT_FORBIDDEN_SCOPE: write scope required',
+    ]) {
+      const mockRpc = vi.fn().mockResolvedValue({ data: null, error: { message } } as RpcResult)
+      const { from } = bucketMocks()
+      const res = await handleRequest(
+        uploadReq({ token_id: 'tok-1', image_base64: PNG_B64, content_type: 'image/png' }),
+        makeDb({ rpc: mockRpc, storage: { from } }),
+      )
+      const body = await res.json() as { error: { message: string } }
+      expect(body.error.message).toContain(message)
+      expect(from).not.toHaveBeenCalled()
+    }
+  })
+
+  it('REST POST /v1/tokens/:id/image calls upload_token_image', async () => {
+    const mockRpc = rpcOk()
+    const { upload, from } = bucketMocks()
+    const req = makeRequest('/v1/tokens/tok-1/image', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ image_base64: `data:image/png;base64,${PNG_B64}` }),
+    )
+    const res = await handleRequest(req, makeDb({ rpc: mockRpc, storage: { from } }))
+    expect(res.status).toBe(200)
+    const body = await res.json() as { data: Record<string, unknown> }
+    expect(body.data).toMatchObject({ id: 'tok-1', imagePath: 'camp-1/tokens/tok-1.png' })
+    expect(mockRpc).toHaveBeenCalledWith('ai_get_token_for_image',
+      expect.objectContaining({ p_token_id: 'tok-1' }))
+    expect(upload).toHaveBeenCalled()
+  })
+})
+
+// ── Map areas (create/update/delete/clear) ────────────────────────────────────
+
+describe('map area tools', () => {
+  function areaReq(name: string, args: Record<string, unknown>): Request {
+    return makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name, arguments: args }, id: 12 }),
+    )
+  }
+
+  async function bodyOf(res: Response): Promise<Record<string, unknown>> {
+    return await res.json() as Record<string, unknown>
+  }
+
+  async function resultOf(res: Response): Promise<Record<string, unknown>> {
+    const body = await res.json() as { result: { content: Array<{ text: string }> } }
+    return JSON.parse(body.result.content[0].text) as Record<string, unknown>
+  }
+
+  it('create_area creates each shape and forwards geometry to ai_create_area', async () => {
+    const cases: Array<[Record<string, unknown>, Record<string, unknown>]> = [
+      [
+        { map_id: 'map-1', shape: 'circle', x: 100, y: 120, radius: 40 },
+        { p_shape: 'circle', p_x2: null, p_y2: null, p_color: null },
+      ],
+      [
+        { map_id: 'map-1', shape: 'square', x: 100, y: 120, radius: 40, color: '#22D3EE' },
+        { p_shape: 'square', p_x2: null, p_y2: null, p_color: '#22D3EE' },
+      ],
+      [
+        { map_id: 'map-1', shape: 'line', x: 10, y: 20, radius: 90, x2: 100, y2: 20 },
+        { p_shape: 'line', p_x2: 100, p_y2: 20 },
+      ],
+      [
+        { map_id: 'map-1', shape: 'cone', x: 10, y: 20, radius: 60, x2: 70, y2: 20 },
+        { p_shape: 'cone', p_x2: 70, p_y2: 20 },
+      ],
+    ]
+    for (const [args, expectedRpc] of cases) {
+      const area = {
+        id: 'area-1', mapId: 'map-1', shape: args['shape'],
+        x: args['x'], y: args['y'], radius: args['radius'],
+        x2: args['x2'] ?? null, y2: args['y2'] ?? null,
+        color: args['color'] ?? '#E0562D',
+      }
+      const mockRpc = vi.fn().mockResolvedValue({ data: area, error: null } as RpcResult)
+      const res = await handleRequest(areaReq('create_area', args), makeDb({ rpc: mockRpc }))
+      expect(res.status).toBe(200)
+      expect(await resultOf(res)).toEqual(area)
+      expect(mockRpc).toHaveBeenCalledWith('ai_create_area', expect.objectContaining({
+        p_map_id: 'map-1', p_x: args['x'], p_y: args['y'], p_radius: args['radius'], ...expectedRpc,
+      }))
+    }
+  })
+
+  it('create_area rejects invalid input before any RPC', async () => {
+    const invalid: Array<[Record<string, unknown>, string]> = [
+      [{ map_id: 'map-1', shape: 'triangle', x: 1, y: 1, radius: 10 }, 'shape must be'],
+      [{ map_id: 'map-1', shape: 'circle', x: 1, y: 1, radius: 0 }, 'radius must be > 0'],
+      [{ map_id: 'map-1', shape: 'circle', x: 1, y: 1, radius: -5 }, 'radius must be > 0'],
+      [{ map_id: 'map-1', shape: 'circle', x: '1', y: 1, radius: 10 }, 'x must be a finite number'],
+      [{ map_id: 'map-1', shape: 'cone', x: 1, y: 1, radius: 10 }, 'x2 must be a finite number'],
+      [{ map_id: 'map-1', shape: 'line', x: 1, y: 1, radius: 10, x2: 50 }, 'y2 must be a finite number'],
+      [{ map_id: 'map-1', shape: 'circle', x: 1, y: 1, radius: 10, x2: 50, y2: 50 }, 'x2/y2 only apply to line/cone'],
+      [{ map_id: 'map-1', shape: 'square', x: 1, y: 1, radius: 10, color: 'orange' }, 'color must be a hex color'],
+      [{ shape: 'circle', x: 1, y: 1, radius: 10 }, 'map_id required'],
+    ]
+    for (const [args, message] of invalid) {
+      const mockRpc = vi.fn().mockResolvedValue({ data: null, error: null } as RpcResult)
+      const res = await handleRequest(areaReq('create_area', args), makeDb({ rpc: mockRpc }))
+      const body = await bodyOf(res) as { error: { message: string } }
+      expect(body.error.message).toContain('TBT_VALIDATION')
+      expect(body.error.message).toContain(message)
+      // Only the best-effort rejected-audit call may happen, never the write RPC.
+      expect(mockRpc).not.toHaveBeenCalledWith('ai_create_area', expect.anything())
+    }
+  })
+
+  it('create_area surfaces RPC bounds errors (out of bounds / radius over diagonal)', async () => {
+    for (const message of [
+      'TBT_VALIDATION: position out of bounds',
+      'TBT_VALIDATION: tip out of bounds',
+      'TBT_VALIDATION: radius must not exceed the map diagonal',
+      'TBT_FORBIDDEN: map not in this campaign',
+    ]) {
+      const mockRpc = vi.fn().mockResolvedValue({ data: null, error: { message } } as RpcResult)
+      const res = await handleRequest(
+        areaReq('create_area', { map_id: 'map-1', shape: 'circle', x: 9999, y: 1, radius: 10 }),
+        makeDb({ rpc: mockRpc }),
+      )
+      const body = await bodyOf(res) as { error: { message: string } }
+      expect(body.error.message).toContain(message)
+    }
+  })
+
+  it('update_area forwards a partial patch to ai_update_area', async () => {
+    const updated = {
+      id: 'area-1', mapId: 'map-1', shape: 'cone', x: 10, y: 20,
+      radius: 80, x2: 90, y2: 20, color: '#E0562D',
+    }
+    const mockRpc = vi.fn().mockResolvedValue({ data: updated, error: null } as RpcResult)
+    const res = await handleRequest(
+      areaReq('update_area', { area_id: 'area-1', patch: { radius: 80, x2: 90 } }),
+      makeDb({ rpc: mockRpc }),
+    )
+    expect(res.status).toBe(200)
+    expect(await resultOf(res)).toEqual(updated)
+    expect(mockRpc).toHaveBeenCalledWith('ai_update_area', expect.objectContaining({
+      p_area_id: 'area-1', p_patch: { radius: 80, x2: 90 },
+    }))
+  })
+
+  it('update_area rejects shape changes, unknown keys and invalid values before any RPC', async () => {
+    const invalid: Array<[Record<string, unknown>, string]> = [
+      [{ area_id: 'area-1', patch: { shape: 'square' } }, 'shape cannot be changed'],
+      [{ area_id: 'area-1', patch: { label: 'x' } }, 'unknown patch field'],
+      [{ area_id: 'area-1', patch: {} }, 'patch must not be empty'],
+      [{ area_id: 'area-1', patch: { radius: 0 } }, 'radius must be > 0'],
+      [{ area_id: 'area-1', patch: { x: 'left' } }, 'x must be a finite number'],
+      [{ area_id: 'area-1', patch: { color: 'not-a-color' } }, 'color must be a hex color'],
+      [{ patch: { x: 1 } }, 'area_id required'],
+    ]
+    for (const [args, message] of invalid) {
+      const mockRpc = vi.fn().mockResolvedValue({ data: null, error: null } as RpcResult)
+      const res = await handleRequest(areaReq('update_area', args), makeDb({ rpc: mockRpc }))
+      const body = await bodyOf(res) as { error: { message: string } }
+      expect(body.error.message).toContain(message)
+      expect(mockRpc).not.toHaveBeenCalledWith('ai_update_area', expect.anything())
+    }
+  })
+
+  it('update_area passes x2: null through so the RPC can reject clearing a cone tip', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({
+      data: null,
+      error: { message: 'TBT_VALIDATION: x2/y2 (tip) required for line/cone' },
+    } as RpcResult)
+    const res = await handleRequest(
+      areaReq('update_area', { area_id: 'area-1', patch: { x2: null } }),
+      makeDb({ rpc: mockRpc }),
+    )
+    expect(mockRpc).toHaveBeenCalledWith('ai_update_area', expect.objectContaining({
+      p_patch: { x2: null },
+    }))
+    const body = await bodyOf(res) as { error: { message: string } }
+    expect(body.error.message).toContain('tip) required for line/cone')
+  })
+
+  it('delete_area and clear_areas call their RPCs and return counts', async () => {
+    const deleteRpc = vi.fn().mockResolvedValue({
+      data: { deleted: true, id: 'area-1', mapId: 'map-1' }, error: null,
+    } as RpcResult)
+    const delRes = await handleRequest(
+      areaReq('delete_area', { area_id: 'area-1' }), makeDb({ rpc: deleteRpc }),
+    )
+    expect(await resultOf(delRes)).toEqual({ deleted: true, id: 'area-1', mapId: 'map-1' })
+    expect(deleteRpc).toHaveBeenCalledWith('ai_delete_area',
+      expect.objectContaining({ p_area_id: 'area-1' }))
+
+    const clearRpc = vi.fn().mockResolvedValue({
+      data: { mapId: 'map-1', deletedCount: 3 }, error: null,
+    } as RpcResult)
+    const clearRes = await handleRequest(
+      areaReq('clear_areas', { map_id: 'map-1' }), makeDb({ rpc: clearRpc }),
+    )
+    expect(await resultOf(clearRes)).toEqual({ mapId: 'map-1', deletedCount: 3 })
+    expect(clearRpc).toHaveBeenCalledWith('ai_clear_areas',
+      expect.objectContaining({ p_map_id: 'map-1' }))
+  })
+
+  it('area tools surface other-campaign and not-found RPC errors', async () => {
+    const cases: Array<[string, Record<string, unknown>, string]> = [
+      ['update_area', { area_id: 'area-x', patch: { x: 1 } }, 'TBT_FORBIDDEN: area not in this campaign'],
+      ['delete_area', { area_id: 'area-x' }, 'TBT_FORBIDDEN: area not in this campaign'],
+      ['delete_area', { area_id: 'missing' }, 'TBT_NOT_FOUND: area not found'],
+      ['clear_areas', { map_id: 'map-x' }, 'TBT_FORBIDDEN: map not in this campaign'],
+    ]
+    for (const [tool, args, message] of cases) {
+      const mockRpc = vi.fn().mockResolvedValue({ data: null, error: { message } } as RpcResult)
+      const res = await handleRequest(areaReq(tool, args), makeDb({ rpc: mockRpc }))
+      const body = await bodyOf(res) as { error: { message: string } }
+      expect(body.error.message).toContain(message)
+    }
+  })
+
+  it('REST routes map to the area tools', async () => {
+    const created = {
+      id: 'area-1', mapId: 'map-1', shape: 'circle', x: 1, y: 2,
+      radius: 30, x2: null, y2: null, color: '#E0562D',
+    }
+    const createRpc = vi.fn().mockResolvedValue({ data: created, error: null } as RpcResult)
+    const createRes = await handleRequest(
+      makeRequest('/v1/maps/map-1/areas', 'POST', withToken(VALID_TOKEN),
+        JSON.stringify({ shape: 'circle', x: 1, y: 2, radius: 30 })),
+      makeDb({ rpc: createRpc }),
+    )
+    expect(createRes.status).toBe(200)
+    expect(((await createRes.json()) as { data: unknown }).data).toEqual(created)
+    expect(createRpc).toHaveBeenCalledWith('ai_create_area',
+      expect.objectContaining({ p_map_id: 'map-1', p_shape: 'circle' }))
+
+    const patchRpc = vi.fn().mockResolvedValue({ data: { ...created, radius: 45 }, error: null } as RpcResult)
+    const patchRes = await handleRequest(
+      makeRequest('/v1/areas/area-1', 'PATCH', withToken(VALID_TOKEN),
+        JSON.stringify({ radius: 45 })),
+      makeDb({ rpc: patchRpc }),
+    )
+    expect(patchRes.status).toBe(200)
+    expect(patchRpc).toHaveBeenCalledWith('ai_update_area',
+      expect.objectContaining({ p_area_id: 'area-1', p_patch: { radius: 45 } }))
+
+    const deleteRpc = vi.fn().mockResolvedValue({
+      data: { deleted: true, id: 'area-1', mapId: 'map-1' }, error: null,
+    } as RpcResult)
+    const deleteRes = await handleRequest(
+      makeRequest('/v1/areas/area-1', 'DELETE', withToken(VALID_TOKEN)),
+      makeDb({ rpc: deleteRpc }),
+    )
+    expect(deleteRes.status).toBe(200)
+    expect(deleteRpc).toHaveBeenCalledWith('ai_delete_area',
+      expect.objectContaining({ p_area_id: 'area-1' }))
+
+    const clearRpc = vi.fn().mockResolvedValue({
+      data: { mapId: 'map-1', deletedCount: 2 }, error: null,
+    } as RpcResult)
+    const clearRes = await handleRequest(
+      makeRequest('/v1/maps/map-1/areas', 'DELETE', withToken(VALID_TOKEN)),
+      makeDb({ rpc: clearRpc }),
+    )
+    expect(clearRes.status).toBe(200)
+    expect(((await clearRes.json()) as { data: unknown }).data)
+      .toEqual({ mapId: 'map-1', deletedCount: 2 })
+    expect(clearRpc).toHaveBeenCalledWith('ai_clear_areas',
+      expect.objectContaining({ p_map_id: 'map-1' }))
+  })
+})
+
