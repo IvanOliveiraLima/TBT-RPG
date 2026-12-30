@@ -9,6 +9,15 @@ import { renderWithI18n } from './helpers/render'
 import { AiTokenSection } from '@/components/campaigns/AiTokenSection'
 import { AiTokenError } from '@/services/ai-tokens'
 
+// ── Mock supabase (AI_GATEWAY_URL) ────────────────────────────────────────────
+
+let mockGatewayUrl = ''
+
+vi.mock('@/lib/supabase', () => ({
+  get AI_GATEWAY_URL() { return mockGatewayUrl },
+  supabase: null,
+}))
+
 // ── Mock ai-tokens service ─────────────────────────────────────────────────────
 
 const mockCreateAiToken = vi.fn()
@@ -410,6 +419,134 @@ describe('AiTokenSection audit log', () => {
     await user.click(toggle)
     await waitFor(() => {
       expect(screen.queryByTestId('ai-token-audit-log')).toBeNull()
+    })
+  })
+})
+
+// ── Connection info block ─────────────────────────────────────────────────────
+
+describe('AiTokenSection connection info', () => {
+  let clipboardWritten: string[]
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mockGatewayUrl = ''
+    mockListAiTokens.mockResolvedValue([])
+    mockListAiAudit.mockResolvedValue([])
+    clipboardWritten = []
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: (s: string) => { clipboardWritten.push(s); return Promise.resolve() } },
+      writable: true,
+      configurable: true,
+    })
+  })
+
+  it('renders the connection info block after expanding', async () => {
+    await setupOpen()
+    await waitFor(() => {
+      expect(screen.getByTestId('ai-connect-info')).toBeDefined()
+    })
+  })
+
+  it('shows EN connect title', async () => {
+    await setupOpen('en')
+    await waitFor(() => {
+      expect(screen.getByText('How to connect')).toBeDefined()
+    })
+  })
+
+  it('shows PT connect title', async () => {
+    await setupOpen('pt')
+    await waitFor(() => {
+      expect(screen.getByText('Como conectar')).toBeDefined()
+    })
+  })
+
+  it('shows resolved MCP endpoint when URL is configured', async () => {
+    mockGatewayUrl = 'https://test.supabase.co/functions/v1/ai-gateway'
+    await setupOpen()
+    await waitFor(() => {
+      expect(screen.getByTestId('ai-connect-endpoint').textContent).toBe(
+        'https://test.supabase.co/functions/v1/ai-gateway/mcp'
+      )
+    })
+  })
+
+  it('shows placeholder when URL is not configured', async () => {
+    mockGatewayUrl = ''
+    await setupOpen()
+    await waitFor(() => {
+      expect(screen.getByTestId('ai-connect-endpoint').textContent).toBe(
+        '<SUPABASE_URL>/functions/v1/ai-gateway/mcp'
+      )
+    })
+  })
+
+  it('placeholder does not contain the string "undefined"', async () => {
+    mockGatewayUrl = ''
+    await setupOpen()
+    await waitFor(() => {
+      expect(screen.getByTestId('ai-connect-endpoint').textContent).not.toContain('undefined')
+    })
+  })
+
+  it('copy config button exists', async () => {
+    await setupOpen()
+    await waitFor(() => {
+      expect(screen.getByTestId('ai-connect-copy-config-btn')).toBeDefined()
+    })
+  })
+
+  it('copy config button copies bundle with endpoint and Authorization header', async () => {
+    mockGatewayUrl = 'https://test.supabase.co/functions/v1/ai-gateway'
+    await setupOpen()
+    await user.click(await screen.findByTestId('ai-connect-copy-config-btn'))
+
+    await waitFor(() => {
+      expect(clipboardWritten.length).toBeGreaterThan(0)
+      const bundle = clipboardWritten[clipboardWritten.length - 1]
+      expect(bundle).toContain('https://test.supabase.co/functions/v1/ai-gateway/mcp')
+      expect(bundle).toContain('Authorization: Bearer')
+    })
+  })
+
+  it('bundle uses placeholder (no undefined) when URL not configured', async () => {
+    mockGatewayUrl = ''
+    await setupOpen()
+    await user.click(await screen.findByTestId('ai-connect-copy-config-btn'))
+
+    await waitFor(() => {
+      expect(clipboardWritten.length).toBeGreaterThan(0)
+      const bundle = clipboardWritten[clipboardWritten.length - 1]
+      expect(bundle).not.toContain('undefined')
+      expect(bundle).toContain('<SUPABASE_URL>')
+    })
+  })
+
+  it('bundle contains real token when token is freshly created', async () => {
+    mockCreateAiToken.mockResolvedValue({ id: 't', token: 'tbt_REALTOKEN', prefix: 'tbt_Y', scopes: ['read'] })
+    await setupOpen()
+
+    const input = await screen.findByTestId('ai-token-name-input')
+    await user.type(input, 'Agent')
+    await user.click(screen.getByTestId('ai-token-create-btn'))
+    await screen.findByTestId('ai-token-reveal')
+
+    await user.click(screen.getByTestId('ai-connect-copy-config-btn'))
+
+    await waitFor(() => {
+      const bundle = clipboardWritten[clipboardWritten.length - 1]
+      expect(bundle).toContain('tbt_REALTOKEN')
+    })
+  })
+
+  it('bundle uses <SEU_TOKEN> placeholder when no token created', async () => {
+    await setupOpen()
+    await user.click(await screen.findByTestId('ai-connect-copy-config-btn'))
+
+    await waitFor(() => {
+      const bundle = clipboardWritten[clipboardWritten.length - 1]
+      expect(bundle).toContain('<SEU_TOKEN>')
     })
   })
 })

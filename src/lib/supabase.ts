@@ -10,6 +10,12 @@ const key = import.meta.env['VITE_SUPABASE_ANON_KEY'] as string | undefined
 export const supabase: SupabaseClient | null =
   url && key ? createClient(url, key) : null
 
+/**
+ * Base URL for the AI gateway Edge Function. Empty string when VITE_SUPABASE_URL
+ * is not configured — callers should check for empty before constructing URLs.
+ */
+export const AI_GATEWAY_URL = url ? `${url}/functions/v1/ai-gateway` : ''
+
 /* ── Auth helpers ─────────────────────────────────────────────────────── */
 
 export async function signIn(email: string, password: string) {

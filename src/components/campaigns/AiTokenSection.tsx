@@ -8,6 +8,7 @@
 
 import { useState, useEffect } from 'react'
 import { useTranslation } from '@/i18n'
+import { AI_GATEWAY_URL } from '@/lib/supabase'
 import {
   createAiToken,
   listAiTokens,
@@ -87,6 +88,7 @@ export function AiTokenSection({ campaignId }: Props) {
   const [createError, setCreateError] = useState<string | null>(null)
   const [createdToken, setCreatedToken] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
+  const [configCopied, setConfigCopied] = useState(false)
 
   // — Revoke state —
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null)
@@ -163,6 +165,28 @@ export function AiTokenSection({ campaignId }: Props) {
       await navigator.clipboard.writeText(createdToken)
       setCopied(true)
       setTimeout(() => setCopied(false), 2000)
+    } catch { /* ignore */ }
+  }
+
+  // — Copy full configuration bundle (endpoint + REST base + auth header) —
+  async function handleCopyConfig() {
+    const endpoint = AI_GATEWAY_URL ? `${AI_GATEWAY_URL}/mcp` : '<SUPABASE_URL>/functions/v1/ai-gateway/mcp'
+    const base = AI_GATEWAY_URL || '<SUPABASE_URL>/functions/v1/ai-gateway'
+    const tokenStr = createdToken ?? '<SEU_TOKEN>'
+    const bundle = [
+      '# TBT-RPG — Integração com IA',
+      '# MCP (Streamable HTTP)',
+      `URL: ${endpoint}`,
+      `Header: Authorization: Bearer ${tokenStr}`,
+      '',
+      '# REST (alternativa)',
+      `Base: ${base}`,
+      `Header: Authorization: Bearer ${tokenStr}`,
+    ].join('\n')
+    try {
+      await navigator.clipboard.writeText(bundle)
+      setConfigCopied(true)
+      setTimeout(() => setConfigCopied(false), 2000)
     } catch { /* ignore */ }
   }
 
@@ -364,18 +388,6 @@ export function AiTokenSection({ campaignId }: Props) {
               {t('ai_token.reveal_dismiss')}
             </button>
           </div>
-
-          {/* MCP endpoint hint */}
-          <div style={{ marginTop: 12 }}>
-            <div style={{ fontSize: 11, color: T.textMuted, marginBottom: 4 }}>
-              {t('ai_token.endpoint_label')}
-            </div>
-            <div style={{ ...CODE_BOX, color: T.textSecondary, fontSize: 11 }}>
-              {`POST <SUPABASE_URL>/functions/v1/ai-gateway/mcp`}
-              {'\n'}
-              {`Authorization: Bearer ${createdToken}`}
-            </div>
-          </div>
         </div>
       )}
 
@@ -512,6 +524,77 @@ export function AiTokenSection({ campaignId }: Props) {
           ))}
         </div>
       )}
+
+      {/* ── Connection info ─────────────────────────────────────────────── */}
+      <div
+        data-testid="ai-connect-info"
+        style={{
+          marginTop: 16,
+          borderTop: `1px solid ${T.borderSubtle}`,
+          paddingTop: 14,
+          marginBottom: 4,
+        }}
+      >
+        <div style={{ ...SECTION_HEADER, marginBottom: 10 }}>
+          {t('ai_token.connect_title')}
+        </div>
+
+        {/* MCP endpoint */}
+        <div style={{ marginBottom: 10 }}>
+          <div style={{ fontSize: 11, color: T.textMuted, marginBottom: 4 }}>
+            {t('ai_token.endpoint_label')}
+          </div>
+          <div
+            data-testid="ai-connect-endpoint"
+            style={{ ...CODE_BOX, fontSize: 11, color: T.textSecondary }}
+          >
+            {AI_GATEWAY_URL ? `${AI_GATEWAY_URL}/mcp` : '<SUPABASE_URL>/functions/v1/ai-gateway/mcp'}
+          </div>
+        </div>
+
+        {/* REST base */}
+        <div style={{ marginBottom: 10 }}>
+          <div style={{ fontSize: 11, color: T.textMuted, marginBottom: 4 }}>
+            {t('ai_token.connect_rest')}
+          </div>
+          <div style={{ ...CODE_BOX, fontSize: 11, color: T.textSecondary }}>
+            {AI_GATEWAY_URL || '<SUPABASE_URL>/functions/v1/ai-gateway'}
+          </div>
+        </div>
+
+        {/* Auth */}
+        <div style={{ marginBottom: 10 }}>
+          <div style={{ fontSize: 11, color: T.textMuted, marginBottom: 4 }}>
+            {t('ai_token.connect_auth')}
+          </div>
+          <div style={{ ...CODE_BOX, fontSize: 11, color: T.textSecondary }}>
+            {'Authorization: Bearer <token>'}
+          </div>
+          <div style={{ fontSize: 11, color: T.textMuted, marginTop: 6, lineHeight: 1.5 }}>
+            {t('ai_token.connect_auth_hint')}
+          </div>
+        </div>
+
+        {/* Copy configuration button */}
+        <button
+          type="button"
+          data-testid="ai-connect-copy-config-btn"
+          onClick={() => { void handleCopyConfig() }}
+          style={{
+            ...SMALL_BTN,
+            marginTop: 4,
+            marginBottom: 10,
+            color: configCopied ? T.success : T.textSecondary,
+          }}
+        >
+          {configCopied ? t('ai_token.copied') : t('ai_token.connect_copy_config')}
+        </button>
+
+        {/* Transport note */}
+        <div style={{ fontSize: 11, color: T.textMuted, lineHeight: 1.5 }}>
+          {t('ai_token.connect_transport')}
+        </div>
+      </div>
 
       {/* ── Audit log (collapsible) ─────────────────────────────────────── */}
       <div style={{ borderTop: `1px solid ${T.borderSubtle}`, paddingTop: 12, marginTop: 4 }}>

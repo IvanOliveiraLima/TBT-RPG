@@ -1084,6 +1084,12 @@ const pt: Record<keyof typeof en, string> = {
   'ai_token.audit_empty':     'Sem atividade recente.',
   'ai_token.scope_read_write':    'Leitura + escrita',
   'ai_token.scope_write_warning': 'O escopo de escrita permite que o agente modifique a campanha (posicionar, mover, editar e remover tokens).',
+  'ai_token.connect_title':        'Como conectar',
+  'ai_token.connect_rest':         'Base REST (alternativa)',
+  'ai_token.connect_auth':         'Autenticação',
+  'ai_token.connect_auth_hint':    'O token é exibido só uma vez na criação. Se perdeu, gere outro.',
+  'ai_token.connect_transport':    'MCP Streamable HTTP — cole o endpoint num cliente MCP (ex.: Claude Desktop) com o header Authorization acima.',
+  'ai_token.connect_copy_config':  'Copiar configuração',
 
 };
 
