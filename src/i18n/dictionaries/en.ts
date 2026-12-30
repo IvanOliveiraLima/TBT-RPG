@@ -1087,7 +1087,7 @@ const en = {
   'ai_token.connect_auth':         'Authentication',
   'ai_token.connect_auth_hint':    'The token is shown only once at creation. If lost, create a new one.',
   'ai_token.connect_transport':    'MCP Streamable HTTP — paste the endpoint into an MCP client (e.g. Claude Desktop) with the Authorization header above.',
-  'ai_token.connect_copy_snippet': 'Copy snippet',
+  'ai_token.connect_copy_config':  'Copy configuration',
 
 } as const;
 

@@ -1089,7 +1089,7 @@ const pt: Record<keyof typeof en, string> = {
   'ai_token.connect_auth':         'Autenticação',
   'ai_token.connect_auth_hint':    'O token é exibido só uma vez na criação. Se perdeu, gere outro.',
   'ai_token.connect_transport':    'MCP Streamable HTTP — cole o endpoint num cliente MCP (ex.: Claude Desktop) com o header Authorization acima.',
-  'ai_token.connect_copy_snippet': 'Copiar snippet',
+  'ai_token.connect_copy_config':  'Copiar configuração',
 
 };
 

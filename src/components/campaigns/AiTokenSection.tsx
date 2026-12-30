@@ -88,8 +88,7 @@ export function AiTokenSection({ campaignId }: Props) {
   const [createError, setCreateError] = useState<string | null>(null)
   const [createdToken, setCreatedToken] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
-  const [endpointCopied, setEndpointCopied] = useState(false)
-  const [snippetCopied, setSnippetCopied] = useState(false)
+  const [configCopied, setConfigCopied] = useState(false)
 
   // — Revoke state —
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null)
@@ -169,25 +168,25 @@ export function AiTokenSection({ campaignId }: Props) {
     } catch { /* ignore */ }
   }
 
-  // — Copy MCP endpoint URL —
-  async function handleCopyEndpoint() {
-    const url = AI_GATEWAY_URL ? `${AI_GATEWAY_URL}/mcp` : '<SUPABASE_URL>/functions/v1/ai-gateway/mcp'
-    try {
-      await navigator.clipboard.writeText(url)
-      setEndpointCopied(true)
-      setTimeout(() => setEndpointCopied(false), 2000)
-    } catch { /* ignore */ }
-  }
-
-  // — Copy full connection snippet (endpoint + Authorization header) —
-  async function handleCopySnippet() {
-    if (!createdToken) return
+  // — Copy full configuration bundle (endpoint + REST base + auth header) —
+  async function handleCopyConfig() {
     const endpoint = AI_GATEWAY_URL ? `${AI_GATEWAY_URL}/mcp` : '<SUPABASE_URL>/functions/v1/ai-gateway/mcp'
-    const snippet = `POST ${endpoint}\nAuthorization: Bearer ${createdToken}`
+    const base = AI_GATEWAY_URL || '<SUPABASE_URL>/functions/v1/ai-gateway'
+    const tokenStr = createdToken ?? '<SEU_TOKEN>'
+    const bundle = [
+      '# TBT-RPG — Integração com IA',
+      '# MCP (Streamable HTTP)',
+      `URL: ${endpoint}`,
+      `Header: Authorization: Bearer ${tokenStr}`,
+      '',
+      '# REST (alternativa)',
+      `Base: ${base}`,
+      `Header: Authorization: Bearer ${tokenStr}`,
+    ].join('\n')
     try {
-      await navigator.clipboard.writeText(snippet)
-      setSnippetCopied(true)
-      setTimeout(() => setSnippetCopied(false), 2000)
+      await navigator.clipboard.writeText(bundle)
+      setConfigCopied(true)
+      setTimeout(() => setConfigCopied(false), 2000)
     } catch { /* ignore */ }
   }
 
@@ -389,32 +388,6 @@ export function AiTokenSection({ campaignId }: Props) {
               {t('ai_token.reveal_dismiss')}
             </button>
           </div>
-
-          {/* MCP endpoint hint */}
-          <div style={{ marginTop: 12 }}>
-            <div style={{ fontSize: 11, color: T.textMuted, marginBottom: 4 }}>
-              {t('ai_token.endpoint_label')}
-            </div>
-            <div style={{ ...CODE_BOX, color: T.textSecondary, fontSize: 11 }}>
-              {`POST ${AI_GATEWAY_URL ? `${AI_GATEWAY_URL}/mcp` : '<SUPABASE_URL>/functions/v1/ai-gateway/mcp'}`}
-              {'\n'}
-              {`Authorization: Bearer ${createdToken}`}
-            </div>
-            <button
-              type="button"
-              data-testid="ai-token-copy-snippet-btn"
-              onClick={() => { void handleCopySnippet() }}
-              style={{
-                ...SMALL_BTN,
-                marginTop: 8,
-                border: `1px solid ${T.borderSubtle}`,
-                color: snippetCopied ? T.success : T.textMuted,
-                fontSize: 11,
-              }}
-            >
-              {snippetCopied ? t('ai_token.copied') : t('ai_token.connect_copy_snippet')}
-            </button>
-          </div>
         </div>
       )}
 
@@ -571,21 +544,11 @@ export function AiTokenSection({ campaignId }: Props) {
           <div style={{ fontSize: 11, color: T.textMuted, marginBottom: 4 }}>
             {t('ai_token.endpoint_label')}
           </div>
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-            <div
-              data-testid="ai-connect-endpoint"
-              style={{ ...CODE_BOX, flex: 1, minWidth: 0, fontSize: 11, color: T.textSecondary }}
-            >
-              {AI_GATEWAY_URL ? `${AI_GATEWAY_URL}/mcp` : '<SUPABASE_URL>/functions/v1/ai-gateway/mcp'}
-            </div>
-            <button
-              type="button"
-              data-testid="ai-connect-copy-endpoint-btn"
-              onClick={() => { void handleCopyEndpoint() }}
-              style={{ ...SMALL_BTN, fontSize: 11, color: endpointCopied ? T.success : T.textSecondary, flexShrink: 0 }}
-            >
-              {endpointCopied ? t('ai_token.copied') : t('ai_token.copy_btn')}
-            </button>
+          <div
+            data-testid="ai-connect-endpoint"
+            style={{ ...CODE_BOX, fontSize: 11, color: T.textSecondary }}
+          >
+            {AI_GATEWAY_URL ? `${AI_GATEWAY_URL}/mcp` : '<SUPABASE_URL>/functions/v1/ai-gateway/mcp'}
           </div>
         </div>
 
@@ -611,6 +574,21 @@ export function AiTokenSection({ campaignId }: Props) {
             {t('ai_token.connect_auth_hint')}
           </div>
         </div>
+
+        {/* Copy configuration button */}
+        <button
+          type="button"
+          data-testid="ai-connect-copy-config-btn"
+          onClick={() => { void handleCopyConfig() }}
+          style={{
+            ...SMALL_BTN,
+            marginTop: 4,
+            marginBottom: 10,
+            color: configCopied ? T.success : T.textSecondary,
+          }}
+        >
+          {configCopied ? t('ai_token.copied') : t('ai_token.connect_copy_config')}
+        </button>
 
         {/* Transport note */}
         <div style={{ fontSize: 11, color: T.textMuted, lineHeight: 1.5 }}>
