@@ -90,7 +90,7 @@ External AI agents (Claude, ChatGPT, custom scripts) can **read and operate** a 
 | File | Role |
 |------|------|
 | `index.ts` | Deno entry point; builds the Supabase client with `service_role` key and calls `handleRequest` |
-| `handler.ts` | Dual transport (MCP `/mcp` + REST `/v1/*`); authenticates; dispatches to 26 tools |
+| `handler.ts` | Dual transport (MCP `/mcp` + REST `/v1/*`); authenticates; dispatches to 27 tools |
 | `initiative.ts` | Pure copy of `src/domain/initiative.ts` functions (startCombat, nextTurn, …) — kept in sync manually |
 | `labels.ts` | Pure copy of `autoNumberLabel`/`escapeRegex` from `CampaignMapViewer.tsx` — kept in sync manually |
 | `README.md` | Complete API reference (all routes, tools, auth, curl examples, MCP client config) |
@@ -116,12 +116,12 @@ Deploy: `npx supabase functions deploy ai-gateway --project-ref <ref> --no-verif
 - Revoked tokens purged after 90 days (`pg_cron` job `trim_ai_revoked_tokens` — Sundays 03:30).
 - **RPCs never insert audit** — only `ai_authorize` logs.
 
-#### Tools (26)
+#### Tools (27)
 
 | Scope | Tools |
 |-------|-------|
 | `read` | `get_campaign`, `list_maps`, `get_map`, `get_combat`, `list_characters`, `list_presets` |
-| `write` | `create_token`, `move_token`, `update_token`, `delete_token`, `publish_map`, `set_fog`, `start_combat`, `end_combat`, `next_turn`, `prev_turn`, `add_combatant`, `remove_combatant`, `set_combatant_hp`, `place_preset`, `place_character`, `upload_token_image`, `create_area`, `update_area`, `delete_area`, `clear_areas` |
+| `write` | `create_token`, `move_token`, `update_token`, `delete_token`, `publish_map`, `set_fog`, `start_combat`, `end_combat`, `next_turn`, `prev_turn`, `add_combatant`, `remove_combatant`, `set_combatant_hp`, `place_preset`, `place_character`, `upload_token_image`, `create_area`, `update_area`, `delete_area`, `clear_areas`, `create_map` |
 
 `place_preset` orchestrates 3–5 steps: `ai_get_preset` → `ai_get_map` (for auto-numbering) →
 optional `ai_update_token` rename → `ai_create_token` → optional `storage.copy` +
@@ -157,6 +157,15 @@ color; the RPCs repeat all of it and add map bounds (coordinates in
 `update_area` is a partial patch without shape (like `updateMapArea`) and
 revalidates the merged geometry; clearing a line/cone tip is rejected.
 Default color `#E0562D` (the UI default). One audit line per operation.
+`create_map` mirrors `uploadCampaignMap`: agent-supplied image (data URL or raw
+base64 + `content_type`, no external URLs; png/jpeg/webp, magic bytes checked,
+**5 MiB decoded cap** vs the UI's 10 MB), dimensions parsed from the image
+header (PNG IHDR / JPEG SOF / WebP VP8X·VP8L·VP8), object at
+`{campaignId}/{mapId}.ext` uploaded before `ai_create_map` (write scope, 20-map
+quota like the UI, name/grid revalidated) and removed if the RPC fails — no
+orphans either way. Born hidden (`published=false`) unless asked; grid defaults
+are the table's (off, size NULL, offsets 0, `#5DCAA5`). Two audit lines:
+`get_campaign` read (resolves the campaign id for the path) + `create_map` write.
 
 #### Propagação ao mestre
 
@@ -182,6 +191,7 @@ supabase/sql/ai_agent_place_character.sql  — ai_get_character (place_character
 supabase/sql/ai_agent_delete_token_image_cleanup.sql — ai_delete_token returns imagePath (storage cleanup)
 supabase/sql/ai_agent_upload_token_image.sql — ai_get_token_for_image + ai_set_token_image previousImagePath (upload_token_image)
 supabase/sql/ai_agent_map_areas.sql        — ai_create_area/ai_update_area/ai_delete_area/ai_clear_areas (map areas; canonical: ai_agent_areas_write.sql)
+supabase/sql/ai_agent_create_map.sql       — ai_create_map (create_map; canonical: ai_agent_maps_write.sql)
 supabase/sql/ai_agent_cleanup_revoked.sql  — pg_cron job for 90-day purge of revoked tokens
 ```
 

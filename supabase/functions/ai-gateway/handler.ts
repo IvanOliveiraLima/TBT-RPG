@@ -345,6 +345,25 @@ const TOOLS = [
     },
   },
   {
+    name: 'create_map',
+    description: 'Create a new map from an agent-supplied image, mirroring the UI upload. Pass image_base64 either as a data URL (data:image/png;base64,...) or as raw base64 with content_type (image/png, image/jpeg or image/webp); external URLs are not accepted. Decoded size limit is 5 MiB (the UI allows 10 MB). Width/height are read from the image header. The map is born hidden (published=false) unless published=true. Optional grid: grid_enabled, grid_size, grid_offset_x, grid_offset_y, grid_color (defaults mirror the table: grid off, no size, offsets 0, color #5DCAA5). Campaign limit is 20 maps, like the UI. Returns the created map. Requires write scope.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name:          { type: 'string',  description: 'Map name (required, up to 100 characters)' },
+        image_base64:  { type: 'string',  description: 'Map image as a data URL (data:image/png;base64,...) or raw base64. PNG, JPEG or WebP, up to 5 MiB decoded.' },
+        content_type:  { type: 'string',  enum: ['image/png', 'image/jpeg', 'image/webp'], description: 'MIME type of the image; required for raw base64, optional (and must match) for a data URL' },
+        published:     { type: 'boolean', description: 'Publish immediately to players (optional, default false = hidden)' },
+        grid_enabled:  { type: 'boolean', description: 'Enable the grid (optional, default false)' },
+        grid_size:     { type: 'number',  description: 'Grid cell size in map units, > 0 (optional, default none)' },
+        grid_offset_x: { type: 'number',  description: 'Grid X offset (optional, default 0)' },
+        grid_offset_y: { type: 'number',  description: 'Grid Y offset (optional, default 0)' },
+        grid_color:    { type: 'string',  description: 'Grid hex color e.g. #5DCAA5 (optional, default #5DCAA5)' },
+      },
+      required: ['name', 'image_base64'],
+    },
+  },
+  {
     name: 'clear_areas',
     description: 'Delete every area on a map (mirrors the UI clear-areas action). Returns {mapId, deletedCount}. Requires write scope.',
     inputSchema: {
@@ -380,6 +399,7 @@ const TOOL_SCOPE: Record<string, string> = {
   update_area:      'write',
   delete_area:      'write',
   clear_areas:      'write',
+  create_map:       'write',
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -489,12 +509,14 @@ function validateAreaRadius(value: unknown): number {
   return radius
 }
 
-// ── Token image upload ────────────────────────────────────────────────────────
+// ── Agent-supplied images (token image + map image) ───────────────────────────
 // The UI accepts up to 10 MB (MAX_BYTES in src/services/campaign-maps.ts), but
-// a token image is rendered in one grid cell and the storage bucket is on a
-// free plan, so the gateway cap is deliberately much smaller: 2 MiB decoded.
-// That also keeps the base64 payload (~2.7 MB of text) reasonable for MCP.
+// the storage bucket is on a free plan and the base64 payload must fit an MCP
+// call, so the gateway caps are deliberately smaller: 2 MiB decoded for a
+// token image (rendered in one grid cell) and 5 MiB for a map image (the
+// whole battlemap). Both are documented in the tool descriptions/README.
 const MAX_TOKEN_IMAGE_BYTES = 2 * 1024 * 1024
+const MAX_MAP_IMAGE_BYTES = 5 * 1024 * 1024
 
 const TOKEN_IMAGE_TYPES: Record<string, { ext: string; magic: (b: Uint8Array) => boolean }> = {
   'image/png': {
@@ -523,14 +545,16 @@ function normalizeImageContentType(value: unknown): string | null {
 }
 
 /**
- * Decode and validate an agent-supplied token image.
+ * Decode and validate an agent-supplied image (token or map).
  * Accepts a data URL (`data:image/png;base64,...`) or raw base64 plus an
  * explicit content_type. External URLs are intentionally not accepted (SSRF).
  * The declared MIME is never trusted on its own: the magic bytes must match.
  */
-function decodeTokenImage(
+function decodeAgentImage(
   imageBase64: unknown,
   contentTypeArg: unknown,
+  maxBytes: number,
+  limitLabel: string,
 ): { bytes: Uint8Array; contentType: string; ext: string } {
   if (typeof imageBase64 !== 'string' || !imageBase64.trim()) {
     throw { message: 'TBT_VALIDATION: image_base64 required (data URL or raw base64)' }
@@ -564,9 +588,9 @@ function decodeTokenImage(
   }
 
   const compact = b64.replace(/\s+/g, '')
-  // Reject oversized payloads before decoding: 2 MiB ≈ 2.8M base64 chars.
-  if (compact.length > Math.ceil(MAX_TOKEN_IMAGE_BYTES / 3) * 4 + 4) {
-    throw { message: 'TBT_VALIDATION: image exceeds the 2 MiB limit for token images' }
+  // Reject oversized payloads before decoding (base64 inflates by ~4/3).
+  if (compact.length > Math.ceil(maxBytes / 3) * 4 + 4) {
+    throw { message: `TBT_VALIDATION: image exceeds the ${limitLabel} limit` }
   }
   if (!/^[A-Za-z0-9+/]+={0,2}$/.test(compact) || compact.length % 4 === 1) {
     throw { message: 'TBT_VALIDATION: image_base64 is not valid base64' }
@@ -582,8 +606,8 @@ function decodeTokenImage(
   if (bytes.length === 0) {
     throw { message: 'TBT_VALIDATION: image_base64 decodes to an empty image' }
   }
-  if (bytes.length > MAX_TOKEN_IMAGE_BYTES) {
-    throw { message: 'TBT_VALIDATION: image exceeds the 2 MiB limit for token images' }
+  if (bytes.length > maxBytes) {
+    throw { message: `TBT_VALIDATION: image exceeds the ${limitLabel} limit` }
   }
 
   const spec = TOKEN_IMAGE_TYPES[declared]
@@ -596,6 +620,88 @@ function decodeTokenImage(
     }
   }
   return { bytes, contentType: declared, ext: spec.ext }
+}
+
+// ── Image dimensions (map creation) ───────────────────────────────────────────
+// The UI measures the file with an <img> (naturalWidth/naturalHeight); the
+// gateway has no DOM, so width/height are parsed from the image headers.
+// Anything unparseable is a validation error before any RPC/storage write —
+// a map row with wrong dimensions would break coordinates, grid and fog.
+
+function parseImageDimensions(
+  bytes: Uint8Array,
+  contentType: string,
+): { width: number; height: number } {
+  const dims =
+    contentType === 'image/png'  ? pngDimensions(bytes) :
+    contentType === 'image/jpeg' ? jpegDimensions(bytes) :
+    contentType === 'image/webp' ? webpDimensions(bytes) :
+    null
+  if (!dims || dims.width <= 0 || dims.height <= 0 || dims.width > 100000 || dims.height > 100000) {
+    throw { message: 'TBT_VALIDATION: could not read image dimensions (corrupt or truncated image)' }
+  }
+  return dims
+}
+
+function pngDimensions(b: Uint8Array): { width: number; height: number } | null {
+  // Signature (8) + IHDR length (4) + "IHDR" (4) + width/height (BE32 each)
+  if (b.length < 24) return null
+  if (b[12] !== 0x49 || b[13] !== 0x48 || b[14] !== 0x44 || b[15] !== 0x52) return null
+  const be32 = (o: number) => ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0
+  return { width: be32(16), height: be32(20) }
+}
+
+function jpegDimensions(b: Uint8Array): { width: number; height: number } | null {
+  // Walk marker segments until a Start-Of-Frame (SOF0–SOF15 except DHT/JPG/DAC)
+  let i = 2 // skip SOI (FF D8), already magic-checked
+  while (i + 1 < b.length) {
+    if (b[i] !== 0xff) return null
+    let marker = b[i + 1]
+    while (marker === 0xff && i + 2 < b.length) { i++; marker = b[i + 1] } // padding
+    if (marker === 0xd9 || marker === 0xda) return null // EOI / SOS before SOF
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) { i += 2; continue }
+    if (i + 3 >= b.length) return null
+    const segLen = (b[i + 2] << 8) | b[i + 3] // includes its own 2 bytes
+    if (segLen < 2) return null
+    const isSof = marker >= 0xc0 && marker <= 0xcf &&
+      marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc
+    if (isSof) {
+      if (i + 8 >= b.length) return null
+      return {
+        height: (b[i + 5] << 8) | b[i + 6],
+        width:  (b[i + 7] << 8) | b[i + 8],
+      }
+    }
+    i += 2 + segLen
+  }
+  return null
+}
+
+function webpDimensions(b: Uint8Array): { width: number; height: number } | null {
+  if (b.length < 21) return null
+  const fourcc = String.fromCharCode(b[12], b[13], b[14], b[15])
+  const le24 = (o: number) => b[o] | (b[o + 1] << 8) | (b[o + 2] << 16)
+  const le16 = (o: number) => b[o] | (b[o + 1] << 8)
+  if (fourcc === 'VP8X') {
+    // Extended: canvas size stored as (width-1, height-1) LE24 at 24/27
+    if (b.length < 30) return null
+    return { width: le24(24) + 1, height: le24(27) + 1 }
+  }
+  if (fourcc === 'VP8L') {
+    // Lossless: 0x2f signature at 20, then 14-bit (width-1) and (height-1)
+    if (b.length < 25 || b[20] !== 0x2f) return null
+    return {
+      width:  ((b[22] & 0x3f) << 8 | b[21]) + 1,
+      height: ((b[24] & 0x0f) << 10 | b[23] << 2 | b[22] >> 6) + 1,
+    }
+  }
+  if (fourcc === 'VP8 ') {
+    // Lossy: frame tag (3) + start code 9d 01 2a at 23, then 14-bit dims
+    if (b.length < 30) return null
+    if (b[23] !== 0x9d || b[24] !== 0x01 || b[25] !== 0x2a) return null
+    return { width: le16(26) & 0x3fff, height: le16(28) & 0x3fff }
+  }
+  return null
 }
 
 // ── Tool dispatcher ───────────────────────────────────────────────────────────
@@ -1104,7 +1210,7 @@ async function callTool(
       }
       // Validate/decode first: cheap, and invalid payloads never touch RPCs
       // or storage. Magic bytes must match the declared type; 2 MiB cap.
-      const image = decodeTokenImage(args['image_base64'], args['content_type'])
+      const image = decodeAgentImage(args['image_base64'], args['content_type'], MAX_TOKEN_IMAGE_BYTES, '2 MiB limit for token images')
 
       // 1) Resolve token → campaign (write scope + membership) before upload
       const { data: tokenData, error: e1 } = await db.rpc('ai_get_token_for_image', {
@@ -1275,6 +1381,98 @@ async function callTool(
         p_map_id:     mapId,
       })
       if (error) throw error
+      return data
+    }
+    // ── create_map ─────────────────────────────────────────────────────────────
+    // New map from an agent-supplied image, mirroring uploadCampaignMap in
+    // src/services/campaign-maps.ts: object at {campaignId}/{mapId}.{ext},
+    // width/height = natural image dimensions, 20-map campaign quota, and
+    // the upload is rolled back if the row insert fails (no orphans).
+    // Generates 2 audit lines: get_campaign (read, resolves the campaign id
+    // for the storage path — campaign always comes from the token, never the
+    // body) and create_map (write, ai_create_map). The image is uploaded
+    // before the RPC so a storage failure creates nothing; if the RPC then
+    // fails (quota, read-only token, validation), the object is removed.
+    case 'create_map': {
+      const rawName = args['name']
+      if (typeof rawName !== 'string' || !rawName.trim()) {
+        throw { message: 'TBT_VALIDATION: name required' }
+      }
+      const name = rawName.trim()
+      if (name.length > 100) {
+        throw { message: 'TBT_VALIDATION: name must be at most 100 characters' }
+      }
+      const published = args['published']
+      if (published !== undefined && published !== null && typeof published !== 'boolean') {
+        throw { message: 'TBT_VALIDATION: published must be a boolean' }
+      }
+      const gridEnabled = args['grid_enabled']
+      if (gridEnabled !== undefined && gridEnabled !== null && typeof gridEnabled !== 'boolean') {
+        throw { message: 'TBT_VALIDATION: grid_enabled must be a boolean' }
+      }
+      let gridSize: number | null = null
+      if (args['grid_size'] !== undefined && args['grid_size'] !== null) {
+        gridSize = validateFiniteNumber(args['grid_size'], 'grid_size')
+        if (gridSize <= 0) {
+          throw { message: 'TBT_VALIDATION: grid_size must be > 0' }
+        }
+      }
+      const gridOffsetX = args['grid_offset_x'] === undefined || args['grid_offset_x'] === null
+        ? null
+        : validateFiniteNumber(args['grid_offset_x'], 'grid_offset_x')
+      const gridOffsetY = args['grid_offset_y'] === undefined || args['grid_offset_y'] === null
+        ? null
+        : validateFiniteNumber(args['grid_offset_y'], 'grid_offset_y')
+      const gridColor = args['grid_color']
+      if (gridColor !== undefined && gridColor !== null) validateHexColor(gridColor, 'grid_color')
+
+      // Validate/decode + measure first: invalid payloads never touch RPCs
+      // or storage. Dimensions come from the image header, never the agent.
+      const image = decodeAgentImage(
+        args['image_base64'], args['content_type'],
+        MAX_MAP_IMAGE_BYTES, '5 MiB limit for map images',
+      )
+      const { width, height } = parseImageDimensions(image.bytes, image.contentType)
+
+      // 1) Resolve the token's campaign for the storage path
+      const { data: campaignData, error: e0 } = await db.rpc('ai_get_campaign', { p_token_hash: hash })
+      if (e0) throw e0
+      const campaignId = (campaignData as Record<string, unknown> | null)?.['id']
+      if (typeof campaignId !== 'string' || !campaignId) {
+        throw { message: 'TBT_INTERNAL: could not resolve campaign for map upload' }
+      }
+
+      // 2) Upload first (upsert false, like the UI): if this fails, no map
+      //    row is created and nothing is left behind.
+      const mapId = crypto.randomUUID()
+      const imagePath = `${campaignId}/${mapId}.${image.ext}`
+      const { error: uploadErr } = await db.storage.from('campaign-maps').upload(
+        imagePath,
+        new Blob([image.bytes as BlobPart], { type: image.contentType }),
+        { contentType: image.contentType, upsert: false },
+      )
+      if (uploadErr) throw { message: `TBT_INTERNAL: map image upload failed: ${uploadErr.message}` }
+
+      // 3) Insert the row (write scope + quota + validation in the RPC).
+      //    Any failure removes the just-uploaded object — no orphans.
+      const { data, error } = await db.rpc('ai_create_map', {
+        p_token_hash:    hash,
+        p_map_id:        mapId,
+        p_name:          name,
+        p_image_path:    imagePath,
+        p_width:         width,
+        p_height:        height,
+        p_published:     published ?? false,
+        p_grid_enabled:  gridEnabled ?? null,
+        p_grid_size:     gridSize,
+        p_grid_offset_x: gridOffsetX,
+        p_grid_offset_y: gridOffsetY,
+        p_grid_color:    gridColor ?? null,
+      })
+      if (error) {
+        await removeTokenImage(db, imagePath)
+        throw error
+      }
       return data
     }
     default:
@@ -1451,6 +1649,12 @@ async function handleRest(
     toolName = 'delete_token'
     const tokenId = seg.split('/')[1]
     args = { token_id: tokenId }
+  }
+
+  // ── POST /v1/maps → create_map ──────────────────────────────────────────────
+  else if (method === 'POST' && seg === 'maps') {
+    toolName = 'create_map'
+    args = await readBody()
   }
 
   // ── POST /v1/maps/{id}/publish → publish_map ────────────────────────────────
