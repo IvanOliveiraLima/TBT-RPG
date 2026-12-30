@@ -20,6 +20,7 @@ function makeDb(overrides?: Partial<DbClient>): DbClient {
         list: vi.fn().mockResolvedValue({ data: [], error: null }),
         download: vi.fn().mockResolvedValue({ data: null, error: null }),
         upload: vi.fn().mockResolvedValue({ error: null }),
+        remove: vi.fn().mockResolvedValue({ error: null }),
       }),
     },
     ...overrides,
@@ -1309,5 +1310,99 @@ describe('place_character tool', () => {
     expect(mockRpc).toHaveBeenCalledWith('ai_create_token', expect.objectContaining({
       p_map_id: 'map-1', p_label: 'Erebus', p_character_id: 'char-1',
     }))
+  })
+})
+
+describe('delete_token image cleanup', () => {
+  function deleteTokenReq(tokenId = 'tok-1'): Request {
+    return makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'delete_token', arguments: { token_id: tokenId } }, id: 9 }),
+    )
+  }
+
+  it('removes the token image from campaign-maps and reports imageRemoved', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({
+      data: { deleted: true, id: 'tok-1', imagePath: 'camp-1/tokens/tok-1.png' }, error: null,
+    } as RpcResult)
+    const mockRemove = vi.fn().mockResolvedValue({ error: null })
+    const mockFrom = vi.fn().mockReturnValue({ remove: mockRemove })
+    const res = await handleRequest(deleteTokenReq(), makeDb({ rpc: mockRpc, storage: { from: mockFrom } }))
+    expect(res.status).toBe(200)
+    const body = await res.json() as { result: { content: Array<{ text: string }> } }
+    const result = JSON.parse(body.result.content[0].text) as Record<string, unknown>
+    expect(result).toMatchObject({
+      deleted: true, id: 'tok-1', imagePath: 'camp-1/tokens/tok-1.png', imageRemoved: true,
+    })
+    expect(result.imageRemovalError).toBeUndefined()
+    expect(mockFrom).toHaveBeenCalledWith('campaign-maps')
+    expect(mockRemove).toHaveBeenCalledWith(['camp-1/tokens/tok-1.png'])
+  })
+
+  it('token without image: no storage call, imageRemoved false without error', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({
+      data: { deleted: true, id: 'tok-1', imagePath: null }, error: null,
+    } as RpcResult)
+    const mockFrom = vi.fn()
+    const res = await handleRequest(deleteTokenReq(), makeDb({ rpc: mockRpc, storage: { from: mockFrom } }))
+    expect(res.status).toBe(200)
+    const body = await res.json() as { result: { content: Array<{ text: string }> } }
+    const result = JSON.parse(body.result.content[0].text) as Record<string, unknown>
+    expect(result).toMatchObject({ deleted: true, id: 'tok-1', imagePath: null, imageRemoved: false })
+    expect(result.imageRemovalError).toBeUndefined()
+    expect(mockFrom).not.toHaveBeenCalled()
+  })
+
+  it('removal failure: token stays deleted, failure is reported not hidden', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({
+      data: { deleted: true, id: 'tok-1', imagePath: 'camp-1/tokens/tok-1.png' }, error: null,
+    } as RpcResult)
+    const mockRemove = vi.fn().mockResolvedValue({ error: { message: 'storage unavailable' } })
+    const db = makeDb({ rpc: mockRpc, storage: { from: vi.fn().mockReturnValue({ remove: mockRemove }) } })
+    const res = await handleRequest(deleteTokenReq(), db)
+    expect(res.status).toBe(200)
+    const body = await res.json() as { result: { content: Array<{ text: string }> } }
+    const result = JSON.parse(body.result.content[0].text) as Record<string, unknown>
+    expect(result).toMatchObject({
+      deleted: true, id: 'tok-1', imagePath: 'camp-1/tokens/tok-1.png',
+      imageRemoved: false, imageRemovalError: 'storage unavailable',
+    })
+  })
+
+  it('RPC errors propagate unchanged and storage is not touched', async () => {
+    for (const message of ['TBT_NOT_FOUND: token not found', 'TBT_FORBIDDEN: token not in this campaign']) {
+      const mockRpc = vi.fn().mockResolvedValue({ data: null, error: { message } } as RpcResult)
+      const mockFrom = vi.fn()
+      const res = await handleRequest(deleteTokenReq(), makeDb({ rpc: mockRpc, storage: { from: mockFrom } }))
+      expect(res.status).toBe(200)
+      const body = await res.json() as { error: { code: number; message: string } }
+      expect(body.error.message).toContain(message)
+      expect(mockFrom).not.toHaveBeenCalled()
+    }
+  })
+
+  it('place_preset: copied image is removed if ai_set_token_image fails', async () => {
+    const preset = {
+      id: 'pr-1', campaignId: 'camp-1', label: 'Goblin', color: '#c0392b',
+      size: 1, imagePath: 'camp-1/presets/pr-1.png', defaultHp: 7,
+    }
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: preset, error: null } as RpcResult) // ai_get_preset
+      .mockResolvedValueOnce({ data: { tokens: [] }, error: null } as RpcResult) // ai_get_map
+      .mockResolvedValueOnce({ data: { id: 'tok-new', label: 'Goblin' }, error: null } as RpcResult) // ai_create_token
+      .mockResolvedValueOnce({ data: null, error: { message: 'TBT_INTERNAL: boom' } } as RpcResult) // ai_set_token_image
+    const mockRemove = vi.fn().mockResolvedValue({ error: null })
+    const bucket = {
+      copy: vi.fn().mockResolvedValue({ error: null }),
+      remove: mockRemove,
+    }
+    const db = makeDb({ rpc: mockRpc, storage: { from: vi.fn().mockReturnValue(bucket) } })
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'place_preset', arguments: { map_id: 'map-1', preset_id: 'pr-1', x: 0, y: 0 } }, id: 10 }),
+    )
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    const body = await res.json() as { error: { message: string } }
+    expect(body.error.message).toContain('boom')
+    expect(mockRemove).toHaveBeenCalledWith(['camp-1/tokens/tok-new.png'])
   })
 })

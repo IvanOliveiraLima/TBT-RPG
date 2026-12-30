@@ -36,6 +36,7 @@ export interface StorageBucket {
     body: Blob,
     options?: { contentType?: string; upsert?: boolean },
   ): Promise<{ error: { message: string } | null }>
+  remove(paths: string[]): Promise<{ error: { message: string } | null }>
 }
 
 export interface DbClient {
@@ -143,7 +144,7 @@ const TOOLS = [
   },
   {
     name: 'delete_token',
-    description: 'Delete a token from a map. Requires write scope.',
+    description: 'Delete a token from a map and remove its image from storage when it has one. Returns {deleted, id, imagePath, imageRemoved}; if image removal fails the token is still deleted and imageRemovalError explains why. Requires write scope.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -360,6 +361,25 @@ function validateHp(value: unknown, field: string, min: number): void {
   }
 }
 
+/**
+ * Best-effort removal of a token image from the campaign-maps bucket.
+ * Never throws: callers decide how to surface a failure. Token images are
+ * per-token copies ({campaignId}/tokens/{tokenId}.{ext}), so removing one
+ * never affects presets or other tokens.
+ */
+async function removeTokenImage(
+  db: DbClient,
+  imagePath: string,
+): Promise<{ removed: boolean; error?: string }> {
+  try {
+    const { error } = await db.storage.from('campaign-maps').remove([imagePath])
+    if (error) return { removed: false, error: error.message }
+    return { removed: true }
+  } catch (e) {
+    return { removed: false, error: e instanceof Error ? e.message : String(e) }
+  }
+}
+
 // ── Tool dispatcher ───────────────────────────────────────────────────────────
 
 async function callTool(
@@ -480,7 +500,20 @@ async function callTool(
         p_token_id:   tokenId,
       })
       if (error) throw error
-      return data
+      const result = (data ?? {}) as Record<string, unknown>
+      const imagePath = typeof result['imagePath'] === 'string' ? result['imagePath'] : null
+      // The token row is already deleted; there is no rollback if storage
+      // removal fails. Mirror the UI's best-effort removal, but do not hide
+      // the failure from the agent: imageRemoved/imageRemovalError say
+      // exactly what happened to the image object.
+      if (!imagePath) return { ...result, imagePath: null, imageRemoved: false }
+      const removal = await removeTokenImage(db, imagePath)
+      return {
+        ...result,
+        imagePath,
+        imageRemoved: removal.removed,
+        ...(removal.error ? { imageRemovalError: removal.error } : {}),
+      }
     }
     case 'publish_map': {
       const mapId = args['map_id']
@@ -714,7 +747,11 @@ async function callTool(
           p_token_id:   tokenId,
           p_image_path: dest,
         })
-        if (e3) throw e3
+        if (e3) {
+          // Do not leave the copied/uploaded object orphaned in storage.
+          await removeTokenImage(db, dest)
+          throw e3
+        }
 
         token['imagePath'] = dest
       }
@@ -825,7 +862,11 @@ async function callTool(
           p_token_id:   tokenId,
           p_image_path: dest,
         })
-        if (e3) throw e3
+        if (e3) {
+          // Do not leave the copied/uploaded object orphaned in storage.
+          await removeTokenImage(db, dest)
+          throw e3
+        }
 
         token['imagePath'] = dest
       }
