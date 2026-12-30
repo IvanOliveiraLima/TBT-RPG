@@ -191,6 +191,7 @@ vi.mock('@/services/campaign-view', () => ({
 vi.mock('@/services/realtime', () => ({
   subscribeCharacterChanges: () => () => {},
   subscribeTokenChanges:     () => () => {},
+  subscribeAreaChanges: () => () => {},
   subscribeFogChanges:       () => () => {},
   subscribeMapsChanges:      () => () => {},
 }))

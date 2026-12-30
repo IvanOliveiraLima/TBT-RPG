@@ -117,6 +117,73 @@ export function subscribeTokenChanges(
   }
 }
 
+// ── Area changes ──────────────────────────────────────────────────────────────
+
+export type AreaChangeEvent = { kind: 'upsert' | 'delete'; id: string }
+
+/**
+ * Subscribes to INSERT, UPDATE and DELETE events on campaign_map_areas,
+ * filtered server-side by map_id. Mirrors subscribeTokenChanges.
+ *
+ * INSERT/UPDATE → `{ kind: 'upsert', id }` — caller refetches the full area list.
+ * DELETE        → `{ kind: 'delete', id }` — caller removes the area locally.
+ *   (old.id is available because realtime_areas.sql sets REPLICA IDENTITY FULL)
+ *
+ * Without this, areas created by the AI agent (or another client) never reach
+ * the master with the map already open: the viewer only fetched areas on
+ * mount and the 5 s poll runs for non-owners only.
+ *
+ * Returns a cleanup function that removes the channel.
+ */
+export function subscribeAreaChanges(
+  mapId: string,
+  onChange: (event: AreaChangeEvent) => void,
+  onStatus: (status: RealtimeStatus) => void,
+): () => void {
+  if (!supabase) {
+    onStatus('inactive')
+    return () => {}
+  }
+
+  // Unique topic per subscriber — same rationale as subscribeTokenChanges.
+  const topic = `area-changes-${crypto.randomUUID()}`
+
+  const channel = supabase
+    .channel(topic)
+    .on(
+      'postgres_changes',
+      { event: 'INSERT', schema: 'public', table: 'campaign_map_areas', filter: `map_id=eq.${mapId}` },
+      (payload) => {
+        const id = (payload.new as Record<string, unknown>)['id'] as string | undefined
+        if (id) onChange({ kind: 'upsert', id })
+      },
+    )
+    .on(
+      'postgres_changes',
+      { event: 'UPDATE', schema: 'public', table: 'campaign_map_areas', filter: `map_id=eq.${mapId}` },
+      (payload) => {
+        const id = (payload.new as Record<string, unknown>)['id'] as string | undefined
+        if (id) onChange({ kind: 'upsert', id })
+      },
+    )
+    .on(
+      'postgres_changes',
+      { event: 'DELETE', schema: 'public', table: 'campaign_map_areas', filter: `map_id=eq.${mapId}` },
+      (payload) => {
+        // old.id is available because REPLICA IDENTITY FULL is set on the table
+        const id = (payload.old as Record<string, unknown>)['id'] as string | undefined
+        if (id) onChange({ kind: 'delete', id })
+      },
+    )
+    .subscribe((status) => {
+      onStatus(status === 'SUBSCRIBED' ? 'active' : 'inactive')
+    })
+
+  return () => {
+    void supabase?.removeChannel(channel)
+  }
+}
+
 /**
  * Subscribes to INSERT and UPDATE events on campaign_map_fog, filtered by map_id.
  *
