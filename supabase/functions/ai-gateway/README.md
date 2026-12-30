@@ -38,6 +38,7 @@ POST   /functions/v1/ai-gateway/v1/tokens                        → create_toke
 POST   /functions/v1/ai-gateway/v1/tokens/:id/move               → move_token       (escopo write)
 PATCH  /functions/v1/ai-gateway/v1/tokens/:id                    → update_token     (escopo write)
 DELETE /functions/v1/ai-gateway/v1/tokens/:id                    → delete_token     (escopo write)
+POST   /functions/v1/ai-gateway/v1/maps                          → create_map   (escopo write)
 POST   /functions/v1/ai-gateway/v1/maps/:id/publish              → publish_map      (escopo write)
 POST   /functions/v1/ai-gateway/v1/maps/:id/fog                  → set_fog          (escopo write)
 POST   /functions/v1/ai-gateway/v1/combat/start                  → start_combat     (escopo write)
@@ -94,6 +95,7 @@ Não requer token. Resposta: `{"ok":true,"service":"ai-gateway"}`
 | `update_area` | `write` | Atualiza uma área (`area_id`, `patch`: x/y/radius/x2/y2/color). Shape não muda (como na UI — apagar e recriar); a geometria final é revalidada inteira. Retorna a área atualizada |
 | `delete_area` | `write` | Apaga uma área (`area_id`); retorna `{deleted, id, mapId}` |
 | `clear_areas` | `write` | Apaga todas as áreas de um mapa (`map_id`), espelhando o clear da UI; retorna `{mapId, deletedCount}` |
+| `create_map` | `write` | Cria um mapa novo a partir de uma imagem (`name`, `image_base64`; `content_type` quando base64 puro; opcionais: `published`, `grid_enabled`, `grid_size`, `grid_offset_x`, `grid_offset_y`, `grid_color`). Aceita data URL ou base64 puro (`image/png`, `image/jpeg`, `image/webp`); URL externa não é aceita. Limite de **5 MiB** decodificados (a UI aceita 10 MB) e magic bytes conferidos; `width`/`height` são lidos do header da imagem. Nasce **oculto** (`published=false`) salvo pedido explícito; defaults de grid são os da tabela (grade desligada, sem tamanho, offsets 0, cor `#5DCAA5`). Limite de 20 mapas por campanha, como na UI. Retorna o mapa criado |
 
 > **Nota sobre auditoria:** cada operação de combate (write) gera **2 linhas de auditoria**:
 > uma de leitura (`read/get_combat`) e uma de escrita (`write/<op>`). Isso é intencional e
@@ -138,6 +140,18 @@ Não requer token. Resposta: `{"ok":true,"service":"ai-gateway"}`
 > geometria final; limpar a ponta (`x2: null`) de line/cone é rejeitado.
 > Uma linha de auditoria por operação. Requer as RPCs de
 > `supabase/sql/ai_agent_map_areas.sql`.
+>
+> **Nota sobre `create_map`:** gera **2 linhas de auditoria**: 1 leitura
+> `get_campaign` (resolve o `campaignId` do path — a campanha sempre vem do
+> token, nunca do corpo) e 1 escrita `create_map` (`ai_create_map`, que exige
+> escopo write, confere a quota de 20 mapas e valida nome/dimensões/grid).
+> A imagem vai para o mesmo path da UI (`{campaignId}/{mapId}.ext`) e é
+> subida **antes** da RPC: falha de upload não cria nada, e falha da RPC
+> (quota, token só-leitura, validação) remove o objeto — sem órfãos, como o
+> rollback do `uploadCampaignMap`. O limite de 5 MiB é menor que os 10 MB da
+> UI porque o bucket é gratuito e o payload base64 (~6,7 MB de texto) precisa
+> caber numa chamada MCP. Requer a RPC de
+> `supabase/sql/ai_agent_create_map.sql`.
 
 ## Deploy
 
