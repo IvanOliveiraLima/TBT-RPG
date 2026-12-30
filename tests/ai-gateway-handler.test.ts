@@ -179,7 +179,7 @@ describe('POST /mcp — JSON-RPC methods', () => {
     expect(body.result).toEqual({})
   })
 
-  it('tools/list returns all 22 tools (6 read + 16 write)', async () => {
+  it('tools/list returns all 26 tools (6 read + 20 write)', async () => {
     const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
       JSON.stringify({ jsonrpc: '2.0', method: 'tools/list', id: 3 }),
     )
@@ -213,7 +213,12 @@ describe('POST /mcp — JSON-RPC methods', () => {
     expect(names).toContain('place_preset')
     expect(names).toContain('place_character')
     expect(names).toContain('upload_token_image')
-    expect(names).toHaveLength(22)
+    // map area write tools
+    expect(names).toContain('create_area')
+    expect(names).toContain('update_area')
+    expect(names).toContain('delete_area')
+    expect(names).toContain('clear_areas')
+    expect(names).toHaveLength(26)
   })
 
   it('tools/call get_campaign calls ai_get_campaign RPC', async () => {
@@ -1655,3 +1660,239 @@ describe('upload_token_image tool', () => {
     expect(upload).toHaveBeenCalled()
   })
 })
+
+// ── Map areas (create/update/delete/clear) ────────────────────────────────────
+
+describe('map area tools', () => {
+  function areaReq(name: string, args: Record<string, unknown>): Request {
+    return makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name, arguments: args }, id: 12 }),
+    )
+  }
+
+  async function bodyOf(res: Response): Promise<Record<string, unknown>> {
+    return await res.json() as Record<string, unknown>
+  }
+
+  async function resultOf(res: Response): Promise<Record<string, unknown>> {
+    const body = await res.json() as { result: { content: Array<{ text: string }> } }
+    return JSON.parse(body.result.content[0].text) as Record<string, unknown>
+  }
+
+  it('create_area creates each shape and forwards geometry to ai_create_area', async () => {
+    const cases: Array<[Record<string, unknown>, Record<string, unknown>]> = [
+      [
+        { map_id: 'map-1', shape: 'circle', x: 100, y: 120, radius: 40 },
+        { p_shape: 'circle', p_x2: null, p_y2: null, p_color: null },
+      ],
+      [
+        { map_id: 'map-1', shape: 'square', x: 100, y: 120, radius: 40, color: '#22D3EE' },
+        { p_shape: 'square', p_x2: null, p_y2: null, p_color: '#22D3EE' },
+      ],
+      [
+        { map_id: 'map-1', shape: 'line', x: 10, y: 20, radius: 90, x2: 100, y2: 20 },
+        { p_shape: 'line', p_x2: 100, p_y2: 20 },
+      ],
+      [
+        { map_id: 'map-1', shape: 'cone', x: 10, y: 20, radius: 60, x2: 70, y2: 20 },
+        { p_shape: 'cone', p_x2: 70, p_y2: 20 },
+      ],
+    ]
+    for (const [args, expectedRpc] of cases) {
+      const area = {
+        id: 'area-1', mapId: 'map-1', shape: args['shape'],
+        x: args['x'], y: args['y'], radius: args['radius'],
+        x2: args['x2'] ?? null, y2: args['y2'] ?? null,
+        color: args['color'] ?? '#E0562D',
+      }
+      const mockRpc = vi.fn().mockResolvedValue({ data: area, error: null } as RpcResult)
+      const res = await handleRequest(areaReq('create_area', args), makeDb({ rpc: mockRpc }))
+      expect(res.status).toBe(200)
+      expect(await resultOf(res)).toEqual(area)
+      expect(mockRpc).toHaveBeenCalledWith('ai_create_area', expect.objectContaining({
+        p_map_id: 'map-1', p_x: args['x'], p_y: args['y'], p_radius: args['radius'], ...expectedRpc,
+      }))
+    }
+  })
+
+  it('create_area rejects invalid input before any RPC', async () => {
+    const invalid: Array<[Record<string, unknown>, string]> = [
+      [{ map_id: 'map-1', shape: 'triangle', x: 1, y: 1, radius: 10 }, 'shape must be'],
+      [{ map_id: 'map-1', shape: 'circle', x: 1, y: 1, radius: 0 }, 'radius must be > 0'],
+      [{ map_id: 'map-1', shape: 'circle', x: 1, y: 1, radius: -5 }, 'radius must be > 0'],
+      [{ map_id: 'map-1', shape: 'circle', x: '1', y: 1, radius: 10 }, 'x must be a finite number'],
+      [{ map_id: 'map-1', shape: 'cone', x: 1, y: 1, radius: 10 }, 'x2 must be a finite number'],
+      [{ map_id: 'map-1', shape: 'line', x: 1, y: 1, radius: 10, x2: 50 }, 'y2 must be a finite number'],
+      [{ map_id: 'map-1', shape: 'circle', x: 1, y: 1, radius: 10, x2: 50, y2: 50 }, 'x2/y2 only apply to line/cone'],
+      [{ map_id: 'map-1', shape: 'square', x: 1, y: 1, radius: 10, color: 'orange' }, 'color must be a hex color'],
+      [{ shape: 'circle', x: 1, y: 1, radius: 10 }, 'map_id required'],
+    ]
+    for (const [args, message] of invalid) {
+      const mockRpc = vi.fn().mockResolvedValue({ data: null, error: null } as RpcResult)
+      const res = await handleRequest(areaReq('create_area', args), makeDb({ rpc: mockRpc }))
+      const body = await bodyOf(res) as { error: { message: string } }
+      expect(body.error.message).toContain('TBT_VALIDATION')
+      expect(body.error.message).toContain(message)
+      // Only the best-effort rejected-audit call may happen, never the write RPC.
+      expect(mockRpc).not.toHaveBeenCalledWith('ai_create_area', expect.anything())
+    }
+  })
+
+  it('create_area surfaces RPC bounds errors (out of bounds / radius over diagonal)', async () => {
+    for (const message of [
+      'TBT_VALIDATION: position out of bounds',
+      'TBT_VALIDATION: tip out of bounds',
+      'TBT_VALIDATION: radius must not exceed the map diagonal',
+      'TBT_FORBIDDEN: map not in this campaign',
+    ]) {
+      const mockRpc = vi.fn().mockResolvedValue({ data: null, error: { message } } as RpcResult)
+      const res = await handleRequest(
+        areaReq('create_area', { map_id: 'map-1', shape: 'circle', x: 9999, y: 1, radius: 10 }),
+        makeDb({ rpc: mockRpc }),
+      )
+      const body = await bodyOf(res) as { error: { message: string } }
+      expect(body.error.message).toContain(message)
+    }
+  })
+
+  it('update_area forwards a partial patch to ai_update_area', async () => {
+    const updated = {
+      id: 'area-1', mapId: 'map-1', shape: 'cone', x: 10, y: 20,
+      radius: 80, x2: 90, y2: 20, color: '#E0562D',
+    }
+    const mockRpc = vi.fn().mockResolvedValue({ data: updated, error: null } as RpcResult)
+    const res = await handleRequest(
+      areaReq('update_area', { area_id: 'area-1', patch: { radius: 80, x2: 90 } }),
+      makeDb({ rpc: mockRpc }),
+    )
+    expect(res.status).toBe(200)
+    expect(await resultOf(res)).toEqual(updated)
+    expect(mockRpc).toHaveBeenCalledWith('ai_update_area', expect.objectContaining({
+      p_area_id: 'area-1', p_patch: { radius: 80, x2: 90 },
+    }))
+  })
+
+  it('update_area rejects shape changes, unknown keys and invalid values before any RPC', async () => {
+    const invalid: Array<[Record<string, unknown>, string]> = [
+      [{ area_id: 'area-1', patch: { shape: 'square' } }, 'shape cannot be changed'],
+      [{ area_id: 'area-1', patch: { label: 'x' } }, 'unknown patch field'],
+      [{ area_id: 'area-1', patch: {} }, 'patch must not be empty'],
+      [{ area_id: 'area-1', patch: { radius: 0 } }, 'radius must be > 0'],
+      [{ area_id: 'area-1', patch: { x: 'left' } }, 'x must be a finite number'],
+      [{ area_id: 'area-1', patch: { color: 'not-a-color' } }, 'color must be a hex color'],
+      [{ patch: { x: 1 } }, 'area_id required'],
+    ]
+    for (const [args, message] of invalid) {
+      const mockRpc = vi.fn().mockResolvedValue({ data: null, error: null } as RpcResult)
+      const res = await handleRequest(areaReq('update_area', args), makeDb({ rpc: mockRpc }))
+      const body = await bodyOf(res) as { error: { message: string } }
+      expect(body.error.message).toContain(message)
+      expect(mockRpc).not.toHaveBeenCalledWith('ai_update_area', expect.anything())
+    }
+  })
+
+  it('update_area passes x2: null through so the RPC can reject clearing a cone tip', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({
+      data: null,
+      error: { message: 'TBT_VALIDATION: x2/y2 (tip) required for line/cone' },
+    } as RpcResult)
+    const res = await handleRequest(
+      areaReq('update_area', { area_id: 'area-1', patch: { x2: null } }),
+      makeDb({ rpc: mockRpc }),
+    )
+    expect(mockRpc).toHaveBeenCalledWith('ai_update_area', expect.objectContaining({
+      p_patch: { x2: null },
+    }))
+    const body = await bodyOf(res) as { error: { message: string } }
+    expect(body.error.message).toContain('tip) required for line/cone')
+  })
+
+  it('delete_area and clear_areas call their RPCs and return counts', async () => {
+    const deleteRpc = vi.fn().mockResolvedValue({
+      data: { deleted: true, id: 'area-1', mapId: 'map-1' }, error: null,
+    } as RpcResult)
+    const delRes = await handleRequest(
+      areaReq('delete_area', { area_id: 'area-1' }), makeDb({ rpc: deleteRpc }),
+    )
+    expect(await resultOf(delRes)).toEqual({ deleted: true, id: 'area-1', mapId: 'map-1' })
+    expect(deleteRpc).toHaveBeenCalledWith('ai_delete_area',
+      expect.objectContaining({ p_area_id: 'area-1' }))
+
+    const clearRpc = vi.fn().mockResolvedValue({
+      data: { mapId: 'map-1', deletedCount: 3 }, error: null,
+    } as RpcResult)
+    const clearRes = await handleRequest(
+      areaReq('clear_areas', { map_id: 'map-1' }), makeDb({ rpc: clearRpc }),
+    )
+    expect(await resultOf(clearRes)).toEqual({ mapId: 'map-1', deletedCount: 3 })
+    expect(clearRpc).toHaveBeenCalledWith('ai_clear_areas',
+      expect.objectContaining({ p_map_id: 'map-1' }))
+  })
+
+  it('area tools surface other-campaign and not-found RPC errors', async () => {
+    const cases: Array<[string, Record<string, unknown>, string]> = [
+      ['update_area', { area_id: 'area-x', patch: { x: 1 } }, 'TBT_FORBIDDEN: area not in this campaign'],
+      ['delete_area', { area_id: 'area-x' }, 'TBT_FORBIDDEN: area not in this campaign'],
+      ['delete_area', { area_id: 'missing' }, 'TBT_NOT_FOUND: area not found'],
+      ['clear_areas', { map_id: 'map-x' }, 'TBT_FORBIDDEN: map not in this campaign'],
+    ]
+    for (const [tool, args, message] of cases) {
+      const mockRpc = vi.fn().mockResolvedValue({ data: null, error: { message } } as RpcResult)
+      const res = await handleRequest(areaReq(tool, args), makeDb({ rpc: mockRpc }))
+      const body = await bodyOf(res) as { error: { message: string } }
+      expect(body.error.message).toContain(message)
+    }
+  })
+
+  it('REST routes map to the area tools', async () => {
+    const created = {
+      id: 'area-1', mapId: 'map-1', shape: 'circle', x: 1, y: 2,
+      radius: 30, x2: null, y2: null, color: '#E0562D',
+    }
+    const createRpc = vi.fn().mockResolvedValue({ data: created, error: null } as RpcResult)
+    const createRes = await handleRequest(
+      makeRequest('/v1/maps/map-1/areas', 'POST', withToken(VALID_TOKEN),
+        JSON.stringify({ shape: 'circle', x: 1, y: 2, radius: 30 })),
+      makeDb({ rpc: createRpc }),
+    )
+    expect(createRes.status).toBe(200)
+    expect(((await createRes.json()) as { data: unknown }).data).toEqual(created)
+    expect(createRpc).toHaveBeenCalledWith('ai_create_area',
+      expect.objectContaining({ p_map_id: 'map-1', p_shape: 'circle' }))
+
+    const patchRpc = vi.fn().mockResolvedValue({ data: { ...created, radius: 45 }, error: null } as RpcResult)
+    const patchRes = await handleRequest(
+      makeRequest('/v1/areas/area-1', 'PATCH', withToken(VALID_TOKEN),
+        JSON.stringify({ radius: 45 })),
+      makeDb({ rpc: patchRpc }),
+    )
+    expect(patchRes.status).toBe(200)
+    expect(patchRpc).toHaveBeenCalledWith('ai_update_area',
+      expect.objectContaining({ p_area_id: 'area-1', p_patch: { radius: 45 } }))
+
+    const deleteRpc = vi.fn().mockResolvedValue({
+      data: { deleted: true, id: 'area-1', mapId: 'map-1' }, error: null,
+    } as RpcResult)
+    const deleteRes = await handleRequest(
+      makeRequest('/v1/areas/area-1', 'DELETE', withToken(VALID_TOKEN)),
+      makeDb({ rpc: deleteRpc }),
+    )
+    expect(deleteRes.status).toBe(200)
+    expect(deleteRpc).toHaveBeenCalledWith('ai_delete_area',
+      expect.objectContaining({ p_area_id: 'area-1' }))
+
+    const clearRpc = vi.fn().mockResolvedValue({
+      data: { mapId: 'map-1', deletedCount: 2 }, error: null,
+    } as RpcResult)
+    const clearRes = await handleRequest(
+      makeRequest('/v1/maps/map-1/areas', 'DELETE', withToken(VALID_TOKEN)),
+      makeDb({ rpc: clearRpc }),
+    )
+    expect(clearRes.status).toBe(200)
+    expect(((await clearRes.json()) as { data: unknown }).data)
+      .toEqual({ mapId: 'map-1', deletedCount: 2 })
+    expect(clearRpc).toHaveBeenCalledWith('ai_clear_areas',
+      expect.objectContaining({ p_map_id: 'map-1' }))
+  })
+})
+
