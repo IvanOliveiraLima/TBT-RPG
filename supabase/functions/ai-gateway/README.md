@@ -22,7 +22,7 @@ Content-Type: application/json
 Authorization: Bearer tbt_...
 ```
 
-Métodos suportados: `initialize`, `ping`, `tools/list`, `tools/call`
+Métodos suportados: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`
 
 ### REST
 

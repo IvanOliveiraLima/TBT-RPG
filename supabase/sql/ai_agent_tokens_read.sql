@@ -497,7 +497,7 @@ BEGIN
       'characterId',   cc.character_id,
       'characterName', cc.character_name,
       'summary',       cc.character_summary
-    ) ORDER BY cc.linked_at), '[]'::jsonb)
+    ) ORDER BY cc.added_at), '[]'::jsonb)
     FROM campaign_characters cc
     WHERE cc.campaign_id = v_auth.r_campaign_id
   );

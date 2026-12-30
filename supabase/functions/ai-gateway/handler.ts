@@ -313,6 +313,23 @@ function extractToken(req: Request): string | null {
   return t.startsWith('tbt_') ? t : null
 }
 
+// ── Input validation ──────────────────────────────────────────────────────────
+
+const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/
+
+function validateHexColor(value: unknown, field: string): void {
+  if (typeof value !== 'string' || !HEX_COLOR_RE.test(value)) {
+    throw { message: `TBT_VALIDATION: ${field} must be a hex color (#RGB or #RRGGBB)` }
+  }
+}
+
+/** HP values are integers; current HP may be 0, max HP must be at least 1. */
+function validateHp(value: unknown, field: string, min: number): void {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < min) {
+    throw { message: `TBT_VALIDATION: ${field} must be an integer >= ${min}` }
+  }
+}
+
 // ── Tool dispatcher ───────────────────────────────────────────────────────────
 
 async function callTool(
@@ -370,6 +387,8 @@ async function callTool(
         p_x:          x,
         p_y:          y,
       }
+      if (args['color']  !== undefined && args['color']  !== null) validateHexColor(args['color'], 'color')
+      if (args['hp_max'] !== undefined && args['hp_max'] !== null) validateHp(args['hp_max'], 'hp_max', 1)
       if (args['label']        !== undefined) rpcArgs['p_label']        = args['label']
       if (args['color']        !== undefined) rpcArgs['p_color']        = args['color']
       if (args['size']         !== undefined) rpcArgs['p_size']         = args['size']
@@ -406,6 +425,12 @@ async function callTool(
       const patch = args['patch']
       if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
         throw { message: 'TBT_VALIDATION: patch must be an object' }
+      }
+      const patchObj = patch as Record<string, unknown>
+      if (patchObj['color'] !== undefined) validateHexColor(patchObj['color'], 'color')
+      // hpMax: null clears the stored value in ai_update_token; keep that flow.
+      if (patchObj['hpMax'] !== undefined && patchObj['hpMax'] !== null) {
+        validateHp(patchObj['hpMax'], 'hpMax', 1)
       }
       const { data, error } = await db.rpc('ai_update_token', {
         p_token_hash: hash,
@@ -514,8 +539,13 @@ async function callTool(
         initiative,
       }
       const hpCurrent = args['hp_current']
+      const hpMaxArg  = args['hp_max']
+      if (hpCurrent !== undefined && hpCurrent !== null) validateHp(hpCurrent, 'hp_current', 0)
+      if (hpMaxArg  !== undefined && hpMaxArg  !== null) validateHp(hpMaxArg, 'hp_max', 1)
       if (typeof hpCurrent === 'number') {
-        const hpMax = typeof args['hp_max'] === 'number' ? args['hp_max'] : hpCurrent
+        const hpMax = typeof hpMaxArg === 'number' ? hpMaxArg : hpCurrent
+        // hp_current 0 without an explicit hp_max would derive max 0.
+        validateHp(hpMax, 'hp_max', 1)
         combatant.hp = { current: hpCurrent, max: hpMax }
       }
       if (typeof args['character_id'] === 'string') combatant.linkedCharacterId = args['character_id']
@@ -549,9 +579,9 @@ async function callTool(
         throw { message: 'TBT_VALIDATION: combatant_id required' }
       }
       const current = args['current']
-      if (typeof current !== 'number') {
-        throw { message: 'TBT_VALIDATION: current must be a number' }
-      }
+      validateHp(current, 'current', 0)
+      const maxArg = args['max']
+      if (maxArg !== undefined && maxArg !== null) validateHp(maxArg, 'max', 1)
       const { data: cur, error: e1 } = await db.rpc('ai_get_combat', { p_token_hash: hash })
       if (e1) throw e1
       const tracker = parseTracker(cur)
@@ -559,7 +589,9 @@ async function callTool(
       if (!combatant) {
         throw { message: 'TBT_NOT_FOUND: combatant not found' }
       }
-      const max = typeof args['max'] === 'number' ? args['max'] : (combatant.hp?.max ?? current)
+      const max = typeof maxArg === 'number' ? maxArg : (combatant.hp?.max ?? current)
+      // current 0 with no stored max and no explicit max would derive max 0.
+      validateHp(max, 'max', 1)
       const next = setCombatantHp(tracker, combatantId, { current, max })
       const { data, error } = await db.rpc('ai_set_initiative', { p_token_hash: hash, p_op: 'set_combatant_hp', p_tracker: next })
       if (error) throw error
@@ -711,11 +743,22 @@ async function handleMcp(req: Request, db: DbClient, hash: string): Promise<Resp
   const { method, params = {}, id } = body
 
   if (method === 'initialize') {
+    const SUPPORTED_PROTOCOLS = ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25']
+    const proposed = params['protocolVersion']
+    const protocolVersion =
+      typeof proposed === 'string' && SUPPORTED_PROTOCOLS.includes(proposed)
+        ? proposed
+        : SUPPORTED_PROTOCOLS[SUPPORTED_PROTOCOLS.length - 1]
     return jsonrpcOk(id, {
-      protocolVersion: '2024-11-05',
+      protocolVersion,
       capabilities: { tools: {} },
       serverInfo: { name: 'TBT-RPG AI Gateway', version: '1.0.0' },
     })
+  }
+
+  // Notification (no id, no response body) — Streamable HTTP answers 202.
+  if (method === 'notifications/initialized') {
+    return new Response(null, { status: 202 })
   }
 
   if (method === 'ping') {
