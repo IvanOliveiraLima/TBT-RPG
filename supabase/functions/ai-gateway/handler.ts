@@ -2,6 +2,17 @@
 // Pure TypeScript (no Deno-specific imports); injectable db client for testability.
 // Implements: MCP Streamable HTTP stateless at /mcp + REST at /v1/.
 
+import {
+  startCombat,
+  endCombat,
+  nextTurn,
+  prevTurn,
+  addCombatant,
+  removeCombatant,
+  setCombatantHp,
+} from './initiative.ts'
+import type { Combatant, InitiativeTracker } from './initiative.ts'
+
 // ── Types ─────────────────────────────────────────────────────────────────────
 
 export interface RpcResult<T = unknown> {
@@ -120,18 +131,128 @@ const TOOLS = [
       required: ['token_id'],
     },
   },
+  {
+    name: 'publish_map',
+    description: 'Publish or hide a map. Requires write scope. When published=true the map becomes visible to players; when false it is hidden. This change takes effect immediately for all viewers.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        map_id:    { type: 'string',  description: 'UUID of the map' },
+        published: { type: 'boolean', description: 'true to publish (visible to players), false to hide' },
+      },
+      required: ['map_id', 'published'],
+    },
+  },
+  {
+    name: 'set_fog',
+    description: 'Control fog of war on a map. Requires write scope. enabled=false means fog is off (all visible). enabled=true with reveal="none" covers all cells; reveal="all" reveals all cells. Omit reveal to keep current revealed state.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        map_id:  { type: 'string',  description: 'UUID of the map' },
+        enabled: { type: 'boolean', description: 'Enable or disable fog of war (optional)' },
+        reveal:  { type: 'string',  enum: ['all', 'none'], description: '"all" reveals every cell, "none" covers every cell (optional)' },
+      },
+      required: ['map_id'],
+    },
+  },
+  // ── Combat / Initiative tools (Fatia 3) ─────────────────────────────────────
+  // Each write operation reads the current tracker (1 audit line: read/get_combat)
+  // then persists via ai_set_initiative (1 audit line: write/<op>).
+  // The 2 audit lines per operation are legitimate (distinct read + write ops),
+  // not the duplicate-audit bug from Fatia 1.
+  {
+    name: 'start_combat',
+    description: 'Start combat: sorts combatants by initiative (descending), sets round to 1 and activates the highest-initiative combatant. Requires write scope.',
+    inputSchema: { type: 'object', properties: {}, required: [] },
+  },
+  {
+    name: 'end_combat',
+    description: 'End combat: clears the active combatant and resets round to 1 without removing combatants. Requires write scope.',
+    inputSchema: { type: 'object', properties: {}, required: [] },
+  },
+  {
+    name: 'next_turn',
+    description: 'Advance to the next combatant in initiative order. Wraps to the first combatant and increments the round when at the end of the list. Requires write scope.',
+    inputSchema: { type: 'object', properties: {}, required: [] },
+  },
+  {
+    name: 'prev_turn',
+    description: 'Go back to the previous combatant in initiative order. Wraps to the last combatant and decrements the round (minimum 1) when at the start. Requires write scope.',
+    inputSchema: { type: 'object', properties: {}, required: [] },
+  },
+  {
+    name: 'add_combatant',
+    description: 'Add a new combatant to the initiative tracker. Does not automatically start combat. Requires write scope.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name:         { type: 'string',  description: 'Combatant name (required)' },
+        initiative:   { type: 'number',  description: 'Initiative roll result (required)' },
+        hp_current:   { type: 'integer', description: 'Current HP (optional)' },
+        hp_max:       { type: 'integer', description: 'Maximum HP (optional; defaults to hp_current when only hp_current is given)' },
+        character_id: { type: 'string',  description: 'Linked character ID from list_characters (optional)' },
+        token_id:     { type: 'string',  description: 'Linked map token UUID (optional)' },
+      },
+      required: ['name', 'initiative'],
+    },
+  },
+  {
+    name: 'remove_combatant',
+    description: 'Remove a combatant from the initiative tracker. If the removed combatant was active, anchors to the next one in sorted order. Requires write scope.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        combatant_id: { type: 'string', description: 'ID of the combatant to remove' },
+      },
+      required: ['combatant_id'],
+    },
+  },
+  {
+    name: 'set_combatant_hp',
+    description: 'Set the HP of a combatant. Requires write scope.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        combatant_id: { type: 'string',  description: 'ID of the combatant' },
+        current:      { type: 'integer', description: 'New current HP (required)' },
+        max:          { type: 'integer', description: 'New max HP (optional; preserves existing max when omitted)' },
+      },
+      required: ['combatant_id', 'current'],
+    },
+  },
 ]
 
 // ── Tool → scope map (for audit log on rejection) ────────────────────────────
 
 const TOOL_SCOPE: Record<string, string> = {
-  create_token: 'write',
-  move_token:   'write',
-  update_token: 'write',
-  delete_token: 'write',
+  create_token:     'write',
+  move_token:       'write',
+  update_token:     'write',
+  delete_token:     'write',
+  publish_map:      'write',
+  set_fog:          'write',
+  start_combat:     'write',
+  end_combat:       'write',
+  next_turn:        'write',
+  prev_turn:        'write',
+  add_combatant:    'write',
+  remove_combatant: 'write',
+  set_combatant_hp: 'write',
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+/** Normalize the JSON blob returned by ai_get_combat into an InitiativeTracker. */
+function parseTracker(data: unknown): InitiativeTracker {
+  const d = (data ?? {}) as Record<string, unknown>
+  return {
+    active:            (d['active'] as boolean)          ?? false,
+    round:             (d['round']  as number)           ?? 1,
+    activeCombatantId: (d['activeCombatantId'] as string | null) ?? null,
+    combatants:        (d['combatants'] as Combatant[])  ?? [],
+  }
+}
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -274,6 +395,144 @@ async function callTool(
         p_token_hash: hash,
         p_token_id:   tokenId,
       })
+      if (error) throw error
+      return data
+    }
+    case 'publish_map': {
+      const mapId = args['map_id']
+      if (!mapId || typeof mapId !== 'string') {
+        throw { message: 'TBT_VALIDATION: map_id required' }
+      }
+      const published = args['published']
+      if (typeof published !== 'boolean') {
+        throw { message: 'TBT_VALIDATION: published must be a boolean' }
+      }
+      const { data, error } = await db.rpc('ai_publish_map', {
+        p_token_hash: hash,
+        p_map_id:     mapId,
+        p_published:  published,
+      })
+      if (error) throw error
+      return data
+    }
+    case 'set_fog': {
+      const mapId = args['map_id']
+      if (!mapId || typeof mapId !== 'string') {
+        throw { message: 'TBT_VALIDATION: map_id required' }
+      }
+      const reveal = args['reveal']
+      if (reveal !== undefined && reveal !== 'all' && reveal !== 'none') {
+        throw { message: 'TBT_VALIDATION: reveal must be "all" or "none"' }
+      }
+      const rpcArgs: Record<string, unknown> = {
+        p_token_hash: hash,
+        p_map_id:     mapId,
+      }
+      if (args['enabled'] !== undefined) rpcArgs['p_enabled'] = args['enabled']
+      if (reveal !== undefined) rpcArgs['p_reveal'] = reveal
+      const { data, error } = await db.rpc('ai_set_fog', rpcArgs)
+      if (error) throw error
+      return data
+    }
+    // ── Combat / Initiative tools (Fatia 3) ───────────────────────────────────
+    // Pattern: read current tracker → apply domain fn in TS → persist via ai_set_initiative.
+    // The master's combat panel polls every 5s and will reflect the agent's writes
+    // automatically — no new realtime subscription is needed.
+    case 'start_combat': {
+      const { data: cur, error: e1 } = await db.rpc('ai_get_combat', { p_token_hash: hash })
+      if (e1) throw e1
+      const next = startCombat(parseTracker(cur))
+      const { data, error } = await db.rpc('ai_set_initiative', { p_token_hash: hash, p_op: 'start_combat', p_tracker: next })
+      if (error) throw error
+      return data
+    }
+    case 'end_combat': {
+      const { data: cur, error: e1 } = await db.rpc('ai_get_combat', { p_token_hash: hash })
+      if (e1) throw e1
+      const next = endCombat(parseTracker(cur))
+      const { data, error } = await db.rpc('ai_set_initiative', { p_token_hash: hash, p_op: 'end_combat', p_tracker: next })
+      if (error) throw error
+      return data
+    }
+    case 'next_turn': {
+      const { data: cur, error: e1 } = await db.rpc('ai_get_combat', { p_token_hash: hash })
+      if (e1) throw e1
+      const next = nextTurn(parseTracker(cur))
+      const { data, error } = await db.rpc('ai_set_initiative', { p_token_hash: hash, p_op: 'next_turn', p_tracker: next })
+      if (error) throw error
+      return data
+    }
+    case 'prev_turn': {
+      const { data: cur, error: e1 } = await db.rpc('ai_get_combat', { p_token_hash: hash })
+      if (e1) throw e1
+      const next = prevTurn(parseTracker(cur))
+      const { data, error } = await db.rpc('ai_set_initiative', { p_token_hash: hash, p_op: 'prev_turn', p_tracker: next })
+      if (error) throw error
+      return data
+    }
+    case 'add_combatant': {
+      const name = args['name']
+      if (!name || typeof name !== 'string' || !name.trim()) {
+        throw { message: 'TBT_VALIDATION: name required' }
+      }
+      const initiative = args['initiative']
+      if (typeof initiative !== 'number') {
+        throw { message: 'TBT_VALIDATION: initiative must be a number' }
+      }
+      const combatant: Combatant = {
+        id:         crypto.randomUUID(),
+        name:       name.trim(),
+        initiative,
+      }
+      const hpCurrent = args['hp_current']
+      if (typeof hpCurrent === 'number') {
+        const hpMax = typeof args['hp_max'] === 'number' ? args['hp_max'] : hpCurrent
+        combatant.hp = { current: hpCurrent, max: hpMax }
+      }
+      if (typeof args['character_id'] === 'string') combatant.linkedCharacterId = args['character_id']
+      if (typeof args['token_id']     === 'string') combatant.tokenId           = args['token_id']
+      const { data: cur, error: e1 } = await db.rpc('ai_get_combat', { p_token_hash: hash })
+      if (e1) throw e1
+      const next = addCombatant(parseTracker(cur), combatant)
+      const { data, error } = await db.rpc('ai_set_initiative', { p_token_hash: hash, p_op: 'add_combatant', p_tracker: next })
+      if (error) throw error
+      return data
+    }
+    case 'remove_combatant': {
+      const combatantId = args['combatant_id']
+      if (!combatantId || typeof combatantId !== 'string') {
+        throw { message: 'TBT_VALIDATION: combatant_id required' }
+      }
+      const { data: cur, error: e1 } = await db.rpc('ai_get_combat', { p_token_hash: hash })
+      if (e1) throw e1
+      const tracker = parseTracker(cur)
+      if (!tracker.combatants.find(c => c.id === combatantId)) {
+        throw { message: 'TBT_NOT_FOUND: combatant not found' }
+      }
+      const next = removeCombatant(tracker, combatantId)
+      const { data, error } = await db.rpc('ai_set_initiative', { p_token_hash: hash, p_op: 'remove_combatant', p_tracker: next })
+      if (error) throw error
+      return data
+    }
+    case 'set_combatant_hp': {
+      const combatantId = args['combatant_id']
+      if (!combatantId || typeof combatantId !== 'string') {
+        throw { message: 'TBT_VALIDATION: combatant_id required' }
+      }
+      const current = args['current']
+      if (typeof current !== 'number') {
+        throw { message: 'TBT_VALIDATION: current must be a number' }
+      }
+      const { data: cur, error: e1 } = await db.rpc('ai_get_combat', { p_token_hash: hash })
+      if (e1) throw e1
+      const tracker = parseTracker(cur)
+      const combatant = tracker.combatants.find(c => c.id === combatantId)
+      if (!combatant) {
+        throw { message: 'TBT_NOT_FOUND: combatant not found' }
+      }
+      const max = typeof args['max'] === 'number' ? args['max'] : (combatant.hp?.max ?? current)
+      const next = setCombatantHp(tracker, combatantId, { current, max })
+      const { data, error } = await db.rpc('ai_set_initiative', { p_token_hash: hash, p_op: 'set_combatant_hp', p_tracker: next })
       if (error) throw error
       return data
     }
@@ -431,6 +690,62 @@ async function handleRest(
     toolName = 'delete_token'
     const tokenId = seg.split('/')[1]
     args = { token_id: tokenId }
+  }
+
+  // ── POST /v1/maps/{id}/publish → publish_map ────────────────────────────────
+  else if (method === 'POST' && /^maps\/[^/]+\/publish$/.test(seg)) {
+    toolName = 'publish_map'
+    const mapId = seg.split('/')[1]
+    const body = await readBody()
+    args = { map_id: mapId, ...body }
+  }
+
+  // ── POST /v1/maps/{id}/fog → set_fog ────────────────────────────────────────
+  else if (method === 'POST' && /^maps\/[^/]+\/fog$/.test(seg)) {
+    toolName = 'set_fog'
+    const mapId = seg.split('/')[1]
+    const body = await readBody()
+    args = { map_id: mapId, ...body }
+  }
+
+  // ── Combat / Initiative REST routes (Fatia 3) ─────────────────────────────
+  // POST /v1/combat/start → start_combat
+  else if (method === 'POST' && seg === 'combat/start') {
+    toolName = 'start_combat'
+  }
+
+  // POST /v1/combat/end → end_combat
+  else if (method === 'POST' && seg === 'combat/end') {
+    toolName = 'end_combat'
+  }
+
+  // POST /v1/combat/next-turn → next_turn
+  else if (method === 'POST' && seg === 'combat/next-turn') {
+    toolName = 'next_turn'
+  }
+
+  // POST /v1/combat/prev-turn → prev_turn
+  else if (method === 'POST' && seg === 'combat/prev-turn') {
+    toolName = 'prev_turn'
+  }
+
+  // POST /v1/combat/combatants → add_combatant
+  else if (method === 'POST' && seg === 'combat/combatants') {
+    toolName = 'add_combatant'
+    args = await readBody()
+  }
+
+  // DELETE /v1/combat/combatants/{id} → remove_combatant
+  else if (method === 'DELETE' && /^combat\/combatants\/[^/]+$/.test(seg)) {
+    toolName = 'remove_combatant'
+    args = { combatant_id: seg.split('/')[2] }
+  }
+
+  // PATCH /v1/combat/combatants/{id}/hp → set_combatant_hp
+  else if (method === 'PATCH' && /^combat\/combatants\/[^/]+\/hp$/.test(seg)) {
+    toolName = 'set_combatant_hp'
+    const parts = seg.split('/')
+    args = { combatant_id: parts[2], ...await readBody() }
   }
 
   else {

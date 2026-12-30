@@ -116,3 +116,85 @@ export function subscribeTokenChanges(
     void supabase?.removeChannel(channel)
   }
 }
+
+/**
+ * Subscribes to INSERT and UPDATE events on campaign_map_fog, filtered by map_id.
+ *
+ * Notify-only: onChange() is a no-arg signal — caller refetches fog state.
+ * DELETE is not handled here (fog rows are upserted, never deleted by the app).
+ *
+ * Returns a cleanup function that removes the channel.
+ */
+export function subscribeFogChanges(
+  mapId: string,
+  onChange: () => void,
+  onStatus: (status: RealtimeStatus) => void,
+): () => void {
+  if (!supabase) {
+    onStatus('inactive')
+    return () => {}
+  }
+
+  const topic = `fog-changes-${crypto.randomUUID()}`
+
+  const channel = supabase
+    .channel(topic)
+    .on(
+      'postgres_changes',
+      { event: 'INSERT', schema: 'public', table: 'campaign_map_fog', filter: `map_id=eq.${mapId}` },
+      () => { onChange() },
+    )
+    .on(
+      'postgres_changes',
+      { event: 'UPDATE', schema: 'public', table: 'campaign_map_fog', filter: `map_id=eq.${mapId}` },
+      () => { onChange() },
+    )
+    .subscribe((status) => {
+      onStatus(status === 'SUBSCRIBED' ? 'active' : 'inactive')
+    })
+
+  return () => {
+    void supabase?.removeChannel(channel)
+  }
+}
+
+/**
+ * Subscribes to INSERT and UPDATE events on campaign_maps, filtered by campaign_id.
+ *
+ * Notify-only: onChange() is a no-arg signal — caller refetches the maps list.
+ * Used by CampaignMapsSection for the master to see publish changes from the AI agent.
+ *
+ * Returns a cleanup function that removes the channel.
+ */
+export function subscribeMapsChanges(
+  campaignId: string,
+  onChange: () => void,
+  onStatus: (status: RealtimeStatus) => void,
+): () => void {
+  if (!supabase) {
+    onStatus('inactive')
+    return () => {}
+  }
+
+  const topic = `maps-changes-${crypto.randomUUID()}`
+
+  const channel = supabase
+    .channel(topic)
+    .on(
+      'postgres_changes',
+      { event: 'INSERT', schema: 'public', table: 'campaign_maps', filter: `campaign_id=eq.${campaignId}` },
+      () => { onChange() },
+    )
+    .on(
+      'postgres_changes',
+      { event: 'UPDATE', schema: 'public', table: 'campaign_maps', filter: `campaign_id=eq.${campaignId}` },
+      () => { onChange() },
+    )
+    .subscribe((status) => {
+      onStatus(status === 'SUBSCRIBED' ? 'active' : 'inactive')
+    })
+
+  return () => {
+    void supabase?.removeChannel(channel)
+  }
+}

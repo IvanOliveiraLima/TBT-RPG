@@ -22,6 +22,13 @@ vi.mock('@/services/campaign-maps', () => ({
   setCampaignMapPublished:  (...args: unknown[]) => mockSetCampaignMapPublished(...args),
 }))
 
+// ── Mock realtime service ─────────────────────────────────────────────────────
+
+vi.mock('@/services/realtime', () => ({
+  subscribeMapsChanges: () => () => {},
+  subscribeFogChanges:  () => () => {},
+}))
+
 // ── Mock CampaignMapViewer (Leaflet doesn't work in jsdom) ────────────────────
 
 import type { GridConfig } from '@/services/campaign-maps'

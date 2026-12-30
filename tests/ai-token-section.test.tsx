@@ -1,6 +1,6 @@
 /**
  * Tests for src/components/campaigns/AiTokenSection.tsx
- * Covers: render, create form, token reveal, revoke two-step, audit log toggle.
+ * Covers: render, collapsible behavior, create form, token reveal, revoke two-step, audit log toggle.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { screen, waitFor } from '@testing-library/react'
@@ -54,8 +54,20 @@ const REVOKED_TOKEN = {
   revokedAt: '2026-01-05T00:00:00Z',
 }
 
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+const user = userEvent.setup()
+
 function setup(lang: 'en' | 'pt' = 'en') {
   return renderWithI18n(<AiTokenSection campaignId="camp-1" />, lang)
+}
+
+/** Render the section and expand it by clicking the toggle. */
+async function setupOpen(lang: 'en' | 'pt' = 'en') {
+  const result = setup(lang)
+  const toggle = await screen.findByTestId('ai-token-section-toggle')
+  await user.click(toggle)
+  return result
 }
 
 // ── Render ────────────────────────────────────────────────────────────────────
@@ -89,15 +101,22 @@ describe('AiTokenSection render', () => {
     })
   })
 
-  it('shows empty state when no tokens', async () => {
+  it('section is collapsed by default — form not in DOM', async () => {
     setup()
+    await waitFor(() => {
+      expect(screen.queryByTestId('ai-token-create-form')).toBeNull()
+    })
+  })
+
+  it('shows empty state after expanding', async () => {
+    await setupOpen()
     await waitFor(() => {
       expect(screen.getByTestId('ai-token-empty')).toBeDefined()
     })
   })
 
-  it('shows create form', async () => {
-    setup()
+  it('shows create form after expanding', async () => {
+    await setupOpen()
     await waitFor(() => {
       expect(screen.getByTestId('ai-token-create-form')).toBeDefined()
       expect(screen.getByTestId('ai-token-name-input')).toBeDefined()
@@ -105,10 +124,42 @@ describe('AiTokenSection render', () => {
     })
   })
 
-  it('shows audit toggle', async () => {
-    setup()
+  it('shows audit toggle after expanding', async () => {
+    await setupOpen()
     await waitFor(() => {
       expect(screen.getByTestId('ai-token-audit-toggle')).toBeDefined()
+    })
+  })
+})
+
+// ── Collapsible behavior ──────────────────────────────────────────────────────
+
+describe('AiTokenSection collapsible', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mockListAiTokens.mockResolvedValue([])
+    mockListAiAudit.mockResolvedValue([])
+  })
+
+  it('toggle has aria-expanded=false by default', async () => {
+    setup()
+    const toggle = await screen.findByTestId('ai-token-section-toggle')
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
+  })
+
+  it('expanding sets aria-expanded=true', async () => {
+    setup()
+    const toggle = await screen.findByTestId('ai-token-section-toggle')
+    await user.click(toggle)
+    expect(toggle.getAttribute('aria-expanded')).toBe('true')
+  })
+
+  it('collapsing hides content', async () => {
+    await setupOpen()
+    const toggle = screen.getByTestId('ai-token-section-toggle')
+    await user.click(toggle)
+    await waitFor(() => {
+      expect(screen.queryByTestId('ai-token-create-form')).toBeNull()
     })
   })
 })
@@ -120,7 +171,7 @@ describe('AiTokenSection token list', () => {
 
   it('renders active tokens', async () => {
     mockListAiTokens.mockResolvedValue([ACTIVE_TOKEN])
-    setup()
+    await setupOpen()
     await waitFor(() => {
       expect(screen.getByTestId('ai-token-list')).toBeDefined()
       expect(screen.getByTestId(`ai-token-row-${ACTIVE_TOKEN.id}`)).toBeDefined()
@@ -130,7 +181,7 @@ describe('AiTokenSection token list', () => {
 
   it('shows revoke button for active token', async () => {
     mockListAiTokens.mockResolvedValue([ACTIVE_TOKEN])
-    setup()
+    await setupOpen()
     await waitFor(() => {
       expect(screen.getByTestId(`ai-token-revoke-${ACTIVE_TOKEN.id}`)).toBeDefined()
     })
@@ -138,7 +189,7 @@ describe('AiTokenSection token list', () => {
 
   it('shows revoked badge for revoked token (EN)', async () => {
     mockListAiTokens.mockResolvedValue([REVOKED_TOKEN])
-    setup('en')
+    await setupOpen('en')
     await waitFor(() => {
       expect(screen.getByTestId(`ai-token-revoked-${REVOKED_TOKEN.id}`)).toBeDefined()
       expect(screen.getByText('Revoked')).toBeDefined()
@@ -147,7 +198,7 @@ describe('AiTokenSection token list', () => {
 
   it('shows revoked badge for revoked token (PT)', async () => {
     mockListAiTokens.mockResolvedValue([REVOKED_TOKEN])
-    setup('pt')
+    await setupOpen('pt')
     await waitFor(() => {
       expect(screen.getByText('Revogado')).toBeDefined()
     })
@@ -155,7 +206,7 @@ describe('AiTokenSection token list', () => {
 
   it('renders prefix with ellipsis', async () => {
     mockListAiTokens.mockResolvedValue([ACTIVE_TOKEN])
-    setup()
+    await setupOpen()
     await waitFor(() => {
       expect(screen.getByText('tbt_ABCDEFGH…')).toBeDefined()
     })
@@ -165,8 +216,6 @@ describe('AiTokenSection token list', () => {
 // ── Create token ──────────────────────────────────────────────────────────────
 
 describe('AiTokenSection create token', () => {
-  const user = userEvent.setup()
-
   beforeEach(() => {
     vi.clearAllMocks()
     mockListAiTokens.mockResolvedValue([])
@@ -174,7 +223,7 @@ describe('AiTokenSection create token', () => {
   })
 
   it('submit button is disabled when name is empty', async () => {
-    setup()
+    await setupOpen()
     await waitFor(() => {
       const btn = screen.getByTestId('ai-token-create-btn') as HTMLButtonElement
       expect(btn.disabled).toBe(true)
@@ -182,7 +231,7 @@ describe('AiTokenSection create token', () => {
   })
 
   it('submit button is enabled when name is typed', async () => {
-    setup()
+    await setupOpen()
     const input = await screen.findByTestId('ai-token-name-input')
     await user.type(input, 'My Agent')
     const btn = screen.getByTestId('ai-token-create-btn') as HTMLButtonElement
@@ -193,7 +242,7 @@ describe('AiTokenSection create token', () => {
     const createdResult = { id: 'new-tok', token: 'tbt_LONGSECRETTOKEN', prefix: 'tbt_LONGSE', scopes: ['read'] }
     mockCreateAiToken.mockResolvedValue(createdResult)
     mockListAiTokens.mockResolvedValue([])
-    setup()
+    await setupOpen()
 
     const input = await screen.findByTestId('ai-token-name-input')
     await user.type(input, 'Claude Desktop')
@@ -208,7 +257,7 @@ describe('AiTokenSection create token', () => {
   it('shows EN reveal title', async () => {
     mockCreateAiToken.mockResolvedValue({ id: 't', token: 'tbt_X', prefix: 'tbt_Y', scopes: ['read'] })
     mockListAiTokens.mockResolvedValue([])
-    setup('en')
+    await setupOpen('en')
 
     const input = await screen.findByTestId('ai-token-name-input')
     await user.type(input, 'Agent')
@@ -222,7 +271,7 @@ describe('AiTokenSection create token', () => {
   it('dismiss button hides reveal', async () => {
     mockCreateAiToken.mockResolvedValue({ id: 't', token: 'tbt_X', prefix: 'tbt_Y', scopes: ['read'] })
     mockListAiTokens.mockResolvedValue([])
-    setup()
+    await setupOpen()
 
     const input = await screen.findByTestId('ai-token-name-input')
     await user.type(input, 'Agent')
@@ -237,7 +286,7 @@ describe('AiTokenSection create token', () => {
 
   it('shows create error on failure', async () => {
     mockCreateAiToken.mockRejectedValue(new AiTokenError('create_failed'))
-    setup()
+    await setupOpen()
 
     const input = await screen.findByTestId('ai-token-name-input')
     await user.type(input, 'Agent')
@@ -251,7 +300,7 @@ describe('AiTokenSection create token', () => {
   it('clears name input after successful create', async () => {
     mockCreateAiToken.mockResolvedValue({ id: 't', token: 'tbt_X', prefix: 'tbt_Y', scopes: ['read'] })
     mockListAiTokens.mockResolvedValue([])
-    setup()
+    await setupOpen()
 
     const input = (await screen.findByTestId('ai-token-name-input')) as HTMLInputElement
     await user.type(input, 'My Agent')
@@ -266,8 +315,6 @@ describe('AiTokenSection create token', () => {
 // ── Revoke two-step ───────────────────────────────────────────────────────────
 
 describe('AiTokenSection revoke two-step', () => {
-  const user = userEvent.setup()
-
   beforeEach(() => {
     vi.clearAllMocks()
     mockListAiTokens.mockResolvedValue([ACTIVE_TOKEN])
@@ -276,7 +323,7 @@ describe('AiTokenSection revoke two-step', () => {
   })
 
   it('shows confirm + cancel after first click', async () => {
-    setup()
+    await setupOpen()
     const revokeBtn = await screen.findByTestId(`ai-token-revoke-${ACTIVE_TOKEN.id}`)
     await user.click(revokeBtn)
 
@@ -285,7 +332,7 @@ describe('AiTokenSection revoke two-step', () => {
   })
 
   it('cancel hides confirm buttons', async () => {
-    setup()
+    await setupOpen()
     const revokeBtn = await screen.findByTestId(`ai-token-revoke-${ACTIVE_TOKEN.id}`)
     await user.click(revokeBtn)
     await user.click(screen.getByTestId(`ai-token-revoke-cancel-${ACTIVE_TOKEN.id}`))
@@ -302,7 +349,7 @@ describe('AiTokenSection revoke two-step', () => {
       .mockResolvedValueOnce([ACTIVE_TOKEN])
       .mockResolvedValue([{ ...ACTIVE_TOKEN, revokedAt: '2026-02-01T00:00:00Z' }])
 
-    setup()
+    await setupOpen()
     const revokeBtn = await screen.findByTestId(`ai-token-revoke-${ACTIVE_TOKEN.id}`)
     await user.click(revokeBtn)
     await user.click(screen.getByTestId(`ai-token-revoke-confirm-${ACTIVE_TOKEN.id}`))
@@ -316,8 +363,6 @@ describe('AiTokenSection revoke two-step', () => {
 // ── Audit log toggle ──────────────────────────────────────────────────────────
 
 describe('AiTokenSection audit log', () => {
-  const user = userEvent.setup()
-
   beforeEach(() => {
     vi.clearAllMocks()
     mockListAiTokens.mockResolvedValue([])
@@ -331,9 +376,9 @@ describe('AiTokenSection audit log', () => {
     })
   })
 
-  it('clicking toggle shows audit log', async () => {
+  it('clicking audit toggle shows audit log', async () => {
     mockListAiAudit.mockResolvedValue([])
-    setup()
+    await setupOpen()
     const toggle = await screen.findByTestId('ai-token-audit-toggle')
     await user.click(toggle)
     await waitFor(() => {
@@ -343,7 +388,7 @@ describe('AiTokenSection audit log', () => {
 
   it('shows EN empty state when no audit entries', async () => {
     mockListAiAudit.mockResolvedValue([])
-    setup('en')
+    await setupOpen('en')
     const toggle = await screen.findByTestId('ai-token-audit-toggle')
     await user.click(toggle)
     await waitFor(() => {
@@ -355,7 +400,7 @@ describe('AiTokenSection audit log', () => {
     mockListAiAudit.mockResolvedValue([
       { tool: 'get_campaign', status: 'ok', createdAt: '2026-01-02T00:00:00Z' },
     ])
-    setup()
+    await setupOpen()
     const toggle = await screen.findByTestId('ai-token-audit-toggle')
     await user.click(toggle)
     await waitFor(() => {
@@ -365,9 +410,9 @@ describe('AiTokenSection audit log', () => {
     })
   })
 
-  it('clicking toggle again hides audit log', async () => {
+  it('clicking audit toggle again hides audit log', async () => {
     mockListAiAudit.mockResolvedValue([])
-    setup()
+    await setupOpen()
     const toggle = await screen.findByTestId('ai-token-audit-toggle')
     await user.click(toggle)
     await screen.findByTestId('ai-token-audit-log')

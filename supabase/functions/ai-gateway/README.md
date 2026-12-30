@@ -33,10 +33,19 @@ GET    /functions/v1/ai-gateway/v1/maps/:id
 GET    /functions/v1/ai-gateway/v1/combat
 GET    /functions/v1/ai-gateway/v1/characters
 
-POST   /functions/v1/ai-gateway/v1/tokens          → create_token  (escopo write)
-POST   /functions/v1/ai-gateway/v1/tokens/:id/move → move_token    (escopo write)
-PATCH  /functions/v1/ai-gateway/v1/tokens/:id      → update_token  (escopo write)
-DELETE /functions/v1/ai-gateway/v1/tokens/:id      → delete_token  (escopo write)
+POST   /functions/v1/ai-gateway/v1/tokens                        → create_token     (escopo write)
+POST   /functions/v1/ai-gateway/v1/tokens/:id/move               → move_token       (escopo write)
+PATCH  /functions/v1/ai-gateway/v1/tokens/:id                    → update_token     (escopo write)
+DELETE /functions/v1/ai-gateway/v1/tokens/:id                    → delete_token     (escopo write)
+POST   /functions/v1/ai-gateway/v1/maps/:id/publish              → publish_map      (escopo write)
+POST   /functions/v1/ai-gateway/v1/maps/:id/fog                  → set_fog          (escopo write)
+POST   /functions/v1/ai-gateway/v1/combat/start                  → start_combat     (escopo write)
+POST   /functions/v1/ai-gateway/v1/combat/end                    → end_combat       (escopo write)
+POST   /functions/v1/ai-gateway/v1/combat/next-turn              → next_turn        (escopo write)
+POST   /functions/v1/ai-gateway/v1/combat/prev-turn              → prev_turn        (escopo write)
+POST   /functions/v1/ai-gateway/v1/combat/combatants             → add_combatant    (escopo write)
+DELETE /functions/v1/ai-gateway/v1/combat/combatants/:id         → remove_combatant (escopo write)
+PATCH  /functions/v1/ai-gateway/v1/combat/combatants/:id/hp      → set_combatant_hp (escopo write)
 ```
 
 ### Health
@@ -49,17 +58,32 @@ Não requer token. Resposta: `{"ok":true,"service":"ai-gateway"}`
 
 ## Ferramentas MCP
 
-| Ferramenta        | Escopo  | Descrição |
-|-------------------|---------|-----------|
-| `get_campaign`    | `read`  | Nome, descrição, número de membros e mapas, mapa publicado ativo |
-| `list_maps`       | `read`  | Todos os mapas da campanha (id, nome, publicado, dimensões, grade) |
-| `get_map`         | `read`  | Mapa específico + tokens, áreas, marcadores, contagem de células de névoa reveladas |
-| `get_combat`      | `read`  | Tracker de iniciativa: combatentes, HP, turno ativo, rodada |
-| `list_characters` | `read`  | Personagens vinculados à campanha |
-| `create_token`    | `write` | Coloca um novo token no mapa (`map_id`, `x`, `y`; opcional: `label`, `color`, `size`, `character_id`) |
-| `move_token`      | `write` | Move token existente (`token_id`, `x`, `y`) |
-| `update_token`    | `write` | Atualiza atributos do token (`token_id`, `patch`: label/color/size/conditions/characterId/hpMax) |
-| `delete_token`    | `write` | Remove token do mapa (`token_id`) |
+| Ferramenta          | Escopo  | Descrição |
+|---------------------|---------|-----------|
+| `get_campaign`      | `read`  | Nome, descrição, número de membros e mapas, mapa publicado ativo |
+| `list_maps`         | `read`  | Todos os mapas da campanha (id, nome, publicado, dimensões, grade) |
+| `get_map`           | `read`  | Mapa específico + tokens, áreas, marcadores, contagem de células de névoa reveladas |
+| `get_combat`        | `read`  | Tracker de iniciativa: combatentes, HP, turno ativo, rodada |
+| `list_characters`   | `read`  | Personagens vinculados à campanha |
+| `create_token`      | `write` | Coloca um novo token no mapa (`map_id`, `x`, `y`; opcional: `label`, `color`, `size`, `character_id`) |
+| `move_token`        | `write` | Move token existente (`token_id`, `x`, `y`) |
+| `update_token`      | `write` | Atualiza atributos do token (`token_id`, `patch`: label/color/size/conditions/characterId/hpMax) |
+| `delete_token`      | `write` | Remove token do mapa (`token_id`) |
+| `publish_map`       | `write` | Publica ou esconde um mapa (`map_id`, `published: boolean`) — efeito imediato para todos os viewers |
+| `set_fog`           | `write` | Controla fog of war de um mapa (`map_id`; opcional: `enabled: boolean`, `reveal: "all"\|"none"`) |
+| `start_combat`      | `write` | Inicia o combate: ordena combatentes por iniciativa (decrescente), round=1, ativa o de maior iniciativa |
+| `end_combat`        | `write` | Encerra o combate: limpa combatente ativo e reseta round para 1; mantém a lista de combatentes |
+| `next_turn`         | `write` | Avança para o próximo combatente em ordem de iniciativa. No fim da lista, volta ao primeiro e incrementa o round |
+| `prev_turn`         | `write` | Volta ao combatente anterior em ordem de iniciativa. No início da lista, vai ao último e decrementa o round (mínimo 1) |
+| `add_combatant`     | `write` | Adiciona um combatente ao tracker (`name`, `initiative`; opcional: `hp_current`, `hp_max`, `character_id`, `token_id`) |
+| `remove_combatant`  | `write` | Remove um combatente pelo id (`combatant_id`). Se era o ativo, ancora no próximo em ordem |
+| `set_combatant_hp`  | `write` | Define o HP de um combatente (`combatant_id`, `current`; opcional: `max`) |
+
+> **Nota sobre auditoria:** cada operação de combate (write) gera **2 linhas de auditoria**:
+> uma de leitura (`read/get_combat`) e uma de escrita (`write/<op>`). Isso é intencional e
+> correto — não é o bug de auditoria dupla da Fatia 1 (que gerava 2 writes para 1 op).
+> O propagação para o mestre e jogadores ocorre via polling de 5s já existente, sem nenhuma
+> subscrição nova ao Supabase Realtime.
 
 ## Deploy
 
@@ -119,6 +143,54 @@ curl -X PATCH $BASE/v1/tokens/<token_id> \
 
 curl -X DELETE $BASE/v1/tokens/<token_id> \
   -H "Authorization: Bearer $TOKEN"
+
+# REST — publicar/esconder mapa (token com escopo write)
+curl -X POST $BASE/v1/maps/<map_id>/publish \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"published":true}'
+
+# REST — controlar fog of war (token com escopo write)
+# Habilitar fog e cobrir todas as células:
+curl -X POST $BASE/v1/maps/<map_id>/fog \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"enabled":true,"reveal":"none"}'
+
+# Revelar todas as células (mantém enabled atual):
+curl -X POST $BASE/v1/maps/<map_id>/fog \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"reveal":"all"}'
+
+# REST — combate (token com escopo write)
+curl -X POST $BASE/v1/combat/start \
+  -H "Authorization: Bearer $TOKEN"
+
+curl -X POST $BASE/v1/combat/end \
+  -H "Authorization: Bearer $TOKEN"
+
+curl -X POST $BASE/v1/combat/next-turn \
+  -H "Authorization: Bearer $TOKEN"
+
+curl -X POST $BASE/v1/combat/prev-turn \
+  -H "Authorization: Bearer $TOKEN"
+
+# Adicionar combatente (nome + iniciativa obrigatórios; HP opcional)
+curl -X POST $BASE/v1/combat/combatants \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"Goblin","initiative":14,"hp_current":7,"hp_max":7}'
+
+# Remover combatente
+curl -X DELETE $BASE/v1/combat/combatants/<combatant_id> \
+  -H "Authorization: Bearer $TOKEN"
+
+# Atualizar HP de um combatente
+curl -X PATCH $BASE/v1/combat/combatants/<combatant_id>/hp \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"current":4}'
 ```
 
 ## Configuração de cliente MCP (exemplo genérico)
