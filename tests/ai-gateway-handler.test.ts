@@ -179,7 +179,7 @@ describe('POST /mcp — JSON-RPC methods', () => {
     expect(body.result).toEqual({})
   })
 
-  it('tools/list returns all 20 tools (6 read + 14 write)', async () => {
+  it('tools/list returns all 22 tools (6 read + 16 write)', async () => {
     const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
       JSON.stringify({ jsonrpc: '2.0', method: 'tools/list', id: 3 }),
     )
@@ -212,7 +212,8 @@ describe('POST /mcp — JSON-RPC methods', () => {
     expect(names).toContain('list_presets')
     expect(names).toContain('place_preset')
     expect(names).toContain('place_character')
-    expect(names).toHaveLength(21)
+    expect(names).toContain('upload_token_image')
+    expect(names).toHaveLength(22)
   })
 
   it('tools/call get_campaign calls ai_get_campaign RPC', async () => {
@@ -1404,5 +1405,253 @@ describe('delete_token image cleanup', () => {
     const body = await res.json() as { error: { message: string } }
     expect(body.error.message).toContain('boom')
     expect(mockRemove).toHaveBeenCalledWith(['camp-1/tokens/tok-new.png'])
+  })
+})
+
+describe('upload_token_image tool', () => {
+  const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01])
+  const JPG_BYTES = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46])
+  const WEBP_BYTES = new Uint8Array([
+    0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50,
+  ])
+  const b64 = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64')
+  const PNG_B64 = b64(PNG_BYTES)
+
+  function uploadReq(args: Record<string, unknown>): Request {
+    return makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'upload_token_image', arguments: args }, id: 11 }),
+    )
+  }
+
+  function bucketMocks() {
+    const upload = vi.fn().mockResolvedValue({ error: null })
+    const remove = vi.fn().mockResolvedValue({ error: null })
+    const from = vi.fn().mockReturnValue({ upload, remove })
+    return { upload, remove, from }
+  }
+
+  function rpcOk(previousImagePath: string | null = null) {
+    return vi.fn()
+      .mockResolvedValueOnce({
+        data: { id: 'tok-1', mapId: 'map-1', campaignId: 'camp-1', imagePath: previousImagePath },
+        error: null,
+      } as RpcResult) // ai_get_token_for_image
+      .mockResolvedValueOnce({
+        data: {
+          id: 'tok-1', imagePath: 'camp-1/tokens/tok-1.png',
+          previousImagePath, campaignId: 'camp-1',
+        },
+        error: null,
+      } as RpcResult) // ai_set_token_image
+  }
+
+  async function resultOf(res: Response): Promise<Record<string, unknown>> {
+    const body = await res.json() as { result: { content: Array<{ text: string }> } }
+    return JSON.parse(body.result.content[0].text) as Record<string, unknown>
+  }
+
+  it('uploads a raw base64 PNG, sets the image and reports no previous image', async () => {
+    const mockRpc = rpcOk()
+    const { upload, remove, from } = bucketMocks()
+    const res = await handleRequest(
+      uploadReq({ token_id: 'tok-1', image_base64: PNG_B64, content_type: 'image/png' }),
+      makeDb({ rpc: mockRpc, storage: { from } }),
+    )
+    expect(res.status).toBe(200)
+    expect(await resultOf(res)).toMatchObject({
+      id: 'tok-1', imagePath: 'camp-1/tokens/tok-1.png',
+      previousImagePath: null, previousImageRemoved: false,
+    })
+    expect(mockRpc).toHaveBeenNthCalledWith(1, 'ai_get_token_for_image',
+      expect.objectContaining({ p_token_id: 'tok-1' }))
+    expect(from).toHaveBeenCalledWith('campaign-maps')
+    expect(upload).toHaveBeenCalledWith('camp-1/tokens/tok-1.png', expect.any(Blob),
+      { contentType: 'image/png', upsert: true })
+    const blob = upload.mock.calls[0][1] as Blob
+    expect(blob.type).toBe('image/png')
+    expect(blob.size).toBe(PNG_BYTES.length)
+    expect(mockRpc).toHaveBeenNthCalledWith(2, 'ai_set_token_image',
+      expect.objectContaining({ p_token_id: 'tok-1', p_image_path: 'camp-1/tokens/tok-1.png' }))
+    expect(remove).not.toHaveBeenCalled()
+  })
+
+  it('accepts a data URL without content_type (jpeg and webp extensions)', async () => {
+    for (const [bytes, mime, ext] of [
+      [JPG_BYTES, 'image/jpeg', 'jpg'],
+      [WEBP_BYTES, 'image/webp', 'webp'],
+    ] as const) {
+      const mockRpc = vi.fn()
+        .mockResolvedValueOnce({
+          data: { id: 'tok-1', mapId: 'map-1', campaignId: 'camp-1', imagePath: null }, error: null,
+        } as RpcResult)
+        .mockResolvedValueOnce({
+          data: { id: 'tok-1', imagePath: `camp-1/tokens/tok-1.${ext}`, previousImagePath: null, campaignId: 'camp-1' },
+          error: null,
+        } as RpcResult)
+      const { upload, from } = bucketMocks()
+      const res = await handleRequest(
+        uploadReq({ token_id: 'tok-1', image_base64: `data:${mime};base64,${b64(bytes)}` }),
+        makeDb({ rpc: mockRpc, storage: { from } }),
+      )
+      expect(res.status).toBe(200)
+      expect(await resultOf(res)).toMatchObject({ imagePath: `camp-1/tokens/tok-1.${ext}` })
+      expect(upload).toHaveBeenCalledWith(`camp-1/tokens/tok-1.${ext}`, expect.any(Blob),
+        { contentType: mime, upsert: true })
+    }
+  })
+
+  it('rejects invalid input before any RPC or storage call', async () => {
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [{ image_base64: PNG_B64, content_type: 'image/png' }, 'token_id required'],
+      [{ token_id: 'tok-1', content_type: 'image/png' }, 'image_base64 required'],
+      [{ token_id: 'tok-1', image_base64: '', content_type: 'image/png' }, 'image_base64 required'],
+      [{ token_id: 'tok-1', image_base64: PNG_B64 }, 'content_type required'],
+      [{ token_id: 'tok-1', image_base64: PNG_B64, content_type: 'image/gif' }, 'content_type must be'],
+      [{ token_id: 'tok-1', image_base64: `data:image/gif;base64,${PNG_B64}` }, 'image type must be'],
+      [{ token_id: 'tok-1', image_base64: `data:image/png,${PNG_B64}` }, 'must be base64-encoded'],
+      [{ token_id: 'tok-1', image_base64: `data:image/png;base64,${PNG_B64}`, content_type: 'image/jpeg' }, 'does not match'],
+      [{ token_id: 'tok-1', image_base64: '!!!not-base64!!!', content_type: 'image/png' }, 'not valid base64'],
+      [{ token_id: 'tok-1', image_base64: 'https://example.com/token.png', content_type: 'image/png' }, 'not valid base64'],
+    ]
+    for (const [args, message] of cases) {
+      const mockRpc = vi.fn()
+      const { from } = bucketMocks()
+      const res = await handleRequest(uploadReq(args), makeDb({ rpc: mockRpc, storage: { from } }))
+      expect(res.status).toBe(200)
+      const body = await res.json() as { error: { code: number; message: string } }
+      expect(body.error.code).toBe(400)
+      expect(body.error.message).toContain('TBT_VALIDATION')
+      expect(body.error.message).toContain(message)
+      expect(mockRpc).not.toHaveBeenCalledWith('ai_get_token_for_image', expect.anything())
+      expect(from).not.toHaveBeenCalled()
+    }
+  })
+
+  it('rejects magic bytes that do not match the declared type', async () => {
+    const cases: Array<[Record<string, unknown>, string]> = [
+      // PNG bytes declared as jpeg
+      [{ token_id: 'tok-1', image_base64: PNG_B64, content_type: 'image/jpeg' }, 'bytes are image/png'],
+      // Not an image at all
+      [{ token_id: 'tok-1', image_base64: b64(new TextEncoder().encode('hello world!')), content_type: 'image/png' }, 'do not match'],
+    ]
+    for (const [args, message] of cases) {
+      const mockRpc = vi.fn()
+      const { from } = bucketMocks()
+      const res = await handleRequest(uploadReq(args), makeDb({ rpc: mockRpc, storage: { from } }))
+      const body = await res.json() as { error: { code: number; message: string } }
+      expect(body.error.code).toBe(400)
+      expect(body.error.message).toContain(message)
+      expect(from).not.toHaveBeenCalled()
+    }
+  })
+
+  it('rejects images above the 2 MiB decoded limit', async () => {
+    const big = new Uint8Array(2 * 1024 * 1024 + 1)
+    big.set(PNG_BYTES)
+    const mockRpc = vi.fn()
+    const { from } = bucketMocks()
+    const res = await handleRequest(
+      uploadReq({ token_id: 'tok-1', image_base64: b64(big), content_type: 'image/png' }),
+      makeDb({ rpc: mockRpc, storage: { from } }),
+    )
+    const body = await res.json() as { error: { code: number; message: string } }
+    expect(body.error.code).toBe(400)
+    expect(body.error.message).toContain('2 MiB')
+    expect(from).not.toHaveBeenCalled()
+  })
+
+  it('replacing with a different extension removes the previous object', async () => {
+    const mockRpc = rpcOk('camp-1/tokens/tok-1.jpg')
+    const { remove, from } = bucketMocks()
+    const res = await handleRequest(
+      uploadReq({ token_id: 'tok-1', image_base64: PNG_B64, content_type: 'image/png' }),
+      makeDb({ rpc: mockRpc, storage: { from } }),
+    )
+    expect(await resultOf(res)).toMatchObject({
+      id: 'tok-1', imagePath: 'camp-1/tokens/tok-1.png',
+      previousImagePath: 'camp-1/tokens/tok-1.jpg', previousImageRemoved: true,
+    })
+    expect(remove).toHaveBeenCalledWith(['camp-1/tokens/tok-1.jpg'])
+  })
+
+  it('previous removal failure is reported, not hidden', async () => {
+    const mockRpc = rpcOk('camp-1/tokens/tok-1.jpg')
+    const { remove, from } = bucketMocks()
+    remove.mockResolvedValue({ error: { message: 'storage unavailable' } })
+    const res = await handleRequest(
+      uploadReq({ token_id: 'tok-1', image_base64: PNG_B64, content_type: 'image/png' }),
+      makeDb({ rpc: mockRpc, storage: { from } }),
+    )
+    expect(await resultOf(res)).toMatchObject({
+      imagePath: 'camp-1/tokens/tok-1.png',
+      previousImagePath: 'camp-1/tokens/tok-1.jpg',
+      previousImageRemoved: false,
+      previousImageRemovalError: 'storage unavailable',
+    })
+  })
+
+  it('same-extension replacement overwrites in place and removes nothing', async () => {
+    const mockRpc = rpcOk('camp-1/tokens/tok-1.png')
+    const { upload, remove, from } = bucketMocks()
+    const res = await handleRequest(
+      uploadReq({ token_id: 'tok-1', image_base64: PNG_B64, content_type: 'image/png' }),
+      makeDb({ rpc: mockRpc, storage: { from } }),
+    )
+    expect(await resultOf(res)).toMatchObject({
+      imagePath: 'camp-1/tokens/tok-1.png',
+      previousImagePath: 'camp-1/tokens/tok-1.png', previousImageRemoved: false,
+    })
+    expect(upload).toHaveBeenCalledWith('camp-1/tokens/tok-1.png', expect.any(Blob),
+      { contentType: 'image/png', upsert: true })
+    expect(remove).not.toHaveBeenCalled()
+  })
+
+  it('ai_set_token_image failure removes the newly uploaded object', async () => {
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({
+        data: { id: 'tok-1', mapId: 'map-1', campaignId: 'camp-1', imagePath: null }, error: null,
+      } as RpcResult)
+      .mockResolvedValueOnce({ data: null, error: { message: 'TBT_INTERNAL: boom' } } as RpcResult)
+    const { remove, from } = bucketMocks()
+    const res = await handleRequest(
+      uploadReq({ token_id: 'tok-1', image_base64: PNG_B64, content_type: 'image/png' }),
+      makeDb({ rpc: mockRpc, storage: { from } }),
+    )
+    const body = await res.json() as { error: { message: string } }
+    expect(body.error.message).toContain('boom')
+    expect(remove).toHaveBeenCalledWith(['camp-1/tokens/tok-1.png'])
+  })
+
+  it('invalid token (not found / other campaign / read-only) never reaches storage', async () => {
+    for (const message of [
+      'TBT_NOT_FOUND: token not found',
+      'TBT_FORBIDDEN: token not in this campaign',
+      'TBT_FORBIDDEN_SCOPE: write scope required',
+    ]) {
+      const mockRpc = vi.fn().mockResolvedValue({ data: null, error: { message } } as RpcResult)
+      const { from } = bucketMocks()
+      const res = await handleRequest(
+        uploadReq({ token_id: 'tok-1', image_base64: PNG_B64, content_type: 'image/png' }),
+        makeDb({ rpc: mockRpc, storage: { from } }),
+      )
+      const body = await res.json() as { error: { message: string } }
+      expect(body.error.message).toContain(message)
+      expect(from).not.toHaveBeenCalled()
+    }
+  })
+
+  it('REST POST /v1/tokens/:id/image calls upload_token_image', async () => {
+    const mockRpc = rpcOk()
+    const { upload, from } = bucketMocks()
+    const req = makeRequest('/v1/tokens/tok-1/image', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ image_base64: `data:image/png;base64,${PNG_B64}` }),
+    )
+    const res = await handleRequest(req, makeDb({ rpc: mockRpc, storage: { from } }))
+    expect(res.status).toBe(200)
+    const body = await res.json() as { data: Record<string, unknown> }
+    expect(body.data).toMatchObject({ id: 'tok-1', imagePath: 'camp-1/tokens/tok-1.png' })
+    expect(mockRpc).toHaveBeenCalledWith('ai_get_token_for_image',
+      expect.objectContaining({ p_token_id: 'tok-1' }))
+    expect(upload).toHaveBeenCalled()
   })
 })
