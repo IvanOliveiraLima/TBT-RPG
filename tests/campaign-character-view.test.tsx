@@ -66,6 +66,8 @@ vi.mock('@/services/realtime', () => ({
     onStatus('inactive')
     return () => {}
   },
+  subscribeFogChanges:  () => () => {},
+  subscribeMapsChanges: () => () => {},
 }))
 
 // ── Mock tab components ───────────────────────────────────────────────────────

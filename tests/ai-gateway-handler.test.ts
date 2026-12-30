@@ -1,0 +1,993 @@
+/**
+ * Tests for supabase/functions/ai-gateway/handler.ts
+ *
+ * handler.ts has zero Deno-specific imports — only Web APIs (Request, Response,
+ * URL, crypto.subtle) which Vitest provides via jsdom. The DbClient is injected
+ * as a mock, so no Supabase connection is needed.
+ */
+import { describe, it, expect, vi } from 'vitest'
+import { handleRequest, sha256hex } from '../supabase/functions/ai-gateway/handler'
+import type { DbClient, RpcResult } from '../supabase/functions/ai-gateway/handler'
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+function makeDb(overrides?: Partial<DbClient>): DbClient {
+  return {
+    rpc: vi.fn().mockResolvedValue({ data: null, error: null }),
+    storage: {
+      from: vi.fn().mockReturnValue({
+        copy: vi.fn().mockResolvedValue({ error: null }),
+      }),
+    },
+    ...overrides,
+  }
+}
+
+function makeRequest(
+  path: string,
+  method = 'GET',
+  headers: Record<string, string> = {},
+  body?: string,
+): Request {
+  return new Request(`https://example.supabase.co/functions/v1/ai-gateway${path}`, {
+    method,
+    headers,
+    body,
+  })
+}
+
+function withToken(token: string): Record<string, string> {
+  return { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' }
+}
+
+const VALID_TOKEN = 'tbt_ValidToken1234567890'
+
+// ── sha256hex ─────────────────────────────────────────────────────────────────
+
+describe('sha256hex', () => {
+  it('returns a 64-char hex string', async () => {
+    const hash = await sha256hex('tbt_sometoken')
+    expect(hash).toMatch(/^[0-9a-f]{64}$/)
+  })
+
+  it('is deterministic', async () => {
+    const a = await sha256hex('tbt_x')
+    const b = await sha256hex('tbt_x')
+    expect(a).toBe(b)
+  })
+
+  it('differs for different inputs', async () => {
+    const a = await sha256hex('tbt_a')
+    const b = await sha256hex('tbt_b')
+    expect(a).not.toBe(b)
+  })
+})
+
+// ── /health ───────────────────────────────────────────────────────────────────
+
+describe('GET /health', () => {
+  it('returns 200 with ok:true without auth', async () => {
+    const req = makeRequest('/health')
+    const res = await handleRequest(req, makeDb())
+    expect(res.status).toBe(200)
+    const body = await res.json() as { ok: boolean; service: string }
+    expect(body.ok).toBe(true)
+    expect(body.service).toBe('ai-gateway')
+  })
+
+  it('no auth required — missing Authorization still returns 200', async () => {
+    const req = makeRequest('/health')
+    const res = await handleRequest(req, makeDb())
+    expect(res.status).toBe(200)
+  })
+})
+
+// ── Auth ──────────────────────────────────────────────────────────────────────
+
+describe('Auth', () => {
+  it('returns 401 when Authorization header is missing', async () => {
+    const req = makeRequest('/mcp', 'POST', { 'Content-Type': 'application/json' }, '{}')
+    const res = await handleRequest(req, makeDb())
+    expect(res.status).toBe(401)
+  })
+
+  it('returns 401 when token does not start with tbt_', async () => {
+    const req = makeRequest('/mcp', 'POST',
+      { 'Authorization': 'Bearer notavalidtoken', 'Content-Type': 'application/json' },
+      '{}',
+    )
+    const res = await handleRequest(req, makeDb())
+    expect(res.status).toBe(401)
+  })
+
+  it('returns 404 for unknown route with valid token', async () => {
+    const req = makeRequest('/unknown', 'GET', withToken(VALID_TOKEN))
+    const res = await handleRequest(req, makeDb())
+    expect(res.status).toBe(404)
+  })
+})
+
+// ── MCP /mcp ──────────────────────────────────────────────────────────────────
+
+describe('POST /mcp — JSON-RPC methods', () => {
+  it('returns 405 for non-POST', async () => {
+    const req = makeRequest('/mcp', 'GET', withToken(VALID_TOKEN))
+    const res = await handleRequest(req, makeDb())
+    expect(res.status).toBe(405)
+  })
+
+  it('returns 400 for invalid JSON body', async () => {
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN), 'not json')
+    const res = await handleRequest(req, makeDb())
+    expect(res.status).toBe(400)
+  })
+
+  it('initialize returns protocolVersion and serverInfo', async () => {
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'initialize', id: 1 }),
+    )
+    const res = await handleRequest(req, makeDb())
+    expect(res.status).toBe(200)
+    const body = await res.json() as { result: { protocolVersion: string; serverInfo: { name: string } } }
+    expect(body.result.protocolVersion).toBe('2024-11-05')
+    expect(body.result.serverInfo.name).toBe('TBT-RPG AI Gateway')
+  })
+
+  it('ping returns empty result', async () => {
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'ping', id: 2 }),
+    )
+    const res = await handleRequest(req, makeDb())
+    expect(res.status).toBe(200)
+    const body = await res.json() as { result: unknown }
+    expect(body.result).toEqual({})
+  })
+
+  it('tools/list returns all 20 tools (6 read + 14 write)', async () => {
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/list', id: 3 }),
+    )
+    const res = await handleRequest(req, makeDb())
+    expect(res.status).toBe(200)
+    const body = await res.json() as { result: { tools: { name: string }[] } }
+    const names = body.result.tools.map((t: { name: string }) => t.name)
+    // read tools
+    expect(names).toContain('get_campaign')
+    expect(names).toContain('list_maps')
+    expect(names).toContain('get_map')
+    expect(names).toContain('get_combat')
+    expect(names).toContain('list_characters')
+    // map/token write tools
+    expect(names).toContain('create_token')
+    expect(names).toContain('move_token')
+    expect(names).toContain('update_token')
+    expect(names).toContain('delete_token')
+    expect(names).toContain('publish_map')
+    expect(names).toContain('set_fog')
+    // combat write tools (Fatia 3)
+    expect(names).toContain('start_combat')
+    expect(names).toContain('end_combat')
+    expect(names).toContain('next_turn')
+    expect(names).toContain('prev_turn')
+    expect(names).toContain('add_combatant')
+    expect(names).toContain('remove_combatant')
+    expect(names).toContain('set_combatant_hp')
+    // preset tools (Fatia 4)
+    expect(names).toContain('list_presets')
+    expect(names).toContain('place_preset')
+    expect(names).toHaveLength(20)
+  })
+
+  it('tools/call get_campaign calls ai_get_campaign RPC', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({ data: { name: 'My Campaign' }, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'get_campaign', arguments: {} }, id: 4 }),
+    )
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    expect(mockRpc).toHaveBeenCalledWith('ai_get_campaign', expect.objectContaining({ p_token_hash: expect.any(String) }))
+  })
+
+  it('tools/call list_maps calls ai_list_maps RPC', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({ data: [], error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'list_maps', arguments: {} }, id: 5 }),
+    )
+    await handleRequest(req, db)
+    expect(mockRpc).toHaveBeenCalledWith('ai_list_maps', expect.objectContaining({ p_token_hash: expect.any(String) }))
+  })
+
+  it('tools/call get_map calls ai_get_map RPC with map_id', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({ data: { id: 'map-1' }, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'get_map', arguments: { map_id: 'map-1' } }, id: 6 }),
+    )
+    await handleRequest(req, db)
+    expect(mockRpc).toHaveBeenCalledWith('ai_get_map', expect.objectContaining({
+      p_token_hash: expect.any(String),
+      p_map_id: 'map-1',
+    }))
+  })
+
+  it('tools/call get_map sets JSON-RPC error code 400 when map_id missing', async () => {
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'get_map', arguments: {} }, id: 7 }),
+    )
+    const res = await handleRequest(req, makeDb())
+    expect(res.status).toBe(200)
+    const body = await res.json() as { error: { code: number } }
+    expect(body.error.code).toBe(400)
+  })
+
+  it('tools/call get_combat calls ai_get_combat RPC', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({ data: { round: 1 }, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'get_combat', arguments: {} }, id: 8 }),
+    )
+    await handleRequest(req, db)
+    expect(mockRpc).toHaveBeenCalledWith('ai_get_combat', expect.objectContaining({ p_token_hash: expect.any(String) }))
+  })
+
+  it('tools/call list_characters calls ai_list_characters RPC', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({ data: [], error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'list_characters', arguments: {} }, id: 9 }),
+    )
+    await handleRequest(req, db)
+    expect(mockRpc).toHaveBeenCalledWith('ai_list_characters', expect.objectContaining({ p_token_hash: expect.any(String) }))
+  })
+
+  it('tools/call publish_map calls ai_publish_map RPC', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({ data: { id: 'map-1', published: true }, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'publish_map', arguments: { map_id: 'map-1', published: true } }, id: 20 }),
+    )
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    expect(mockRpc).toHaveBeenCalledWith('ai_publish_map', expect.objectContaining({
+      p_token_hash: expect.any(String),
+      p_map_id:     'map-1',
+      p_published:  true,
+    }))
+  })
+
+  it('tools/call publish_map sets error 400 when map_id missing', async () => {
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'publish_map', arguments: { published: true } }, id: 21 }),
+    )
+    const res = await handleRequest(req, makeDb())
+    expect(res.status).toBe(200)
+    const body = await res.json() as { error: { code: number } }
+    expect(body.error.code).toBe(400)
+  })
+
+  it('tools/call publish_map sets error 400 when published is not a boolean', async () => {
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'publish_map', arguments: { map_id: 'map-1', published: 'yes' } }, id: 22 }),
+    )
+    const res = await handleRequest(req, makeDb())
+    expect(res.status).toBe(200)
+    const body = await res.json() as { error: { code: number } }
+    expect(body.error.code).toBe(400)
+  })
+
+  it('tools/call set_fog calls ai_set_fog RPC', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({ data: { mapId: 'map-1', enabled: true, revealedCount: 0 }, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'set_fog', arguments: { map_id: 'map-1', enabled: true, reveal: 'none' } }, id: 23 }),
+    )
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    expect(mockRpc).toHaveBeenCalledWith('ai_set_fog', expect.objectContaining({
+      p_token_hash: expect.any(String),
+      p_map_id:     'map-1',
+      p_enabled:    true,
+      p_reveal:     'none',
+    }))
+  })
+
+  it('tools/call set_fog without optional fields omits them from RPC args', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({ data: { mapId: 'map-1', enabled: false, revealedCount: 0 }, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'set_fog', arguments: { map_id: 'map-1' } }, id: 24 }),
+    )
+    await handleRequest(req, db)
+    const rpcArgs = (mockRpc.mock.calls[0] as [string, Record<string, unknown>])[1]
+    expect(rpcArgs).not.toHaveProperty('p_enabled')
+    expect(rpcArgs).not.toHaveProperty('p_reveal')
+  })
+
+  it('tools/call set_fog sets error 400 when map_id missing', async () => {
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'set_fog', arguments: {} }, id: 25 }),
+    )
+    const res = await handleRequest(req, makeDb())
+    expect(res.status).toBe(200)
+    const body = await res.json() as { error: { code: number } }
+    expect(body.error.code).toBe(400)
+  })
+
+  it('tools/call set_fog sets error 400 when reveal is invalid', async () => {
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'set_fog', arguments: { map_id: 'map-1', reveal: 'partial' } }, id: 26 }),
+    )
+    const res = await handleRequest(req, makeDb())
+    expect(res.status).toBe(200)
+    const body = await res.json() as { error: { code: number } }
+    expect(body.error.code).toBe(400)
+  })
+
+  // ── Combat tools (Fatia 3) ─────────────────────────────────────────────────
+
+  it('tools/call start_combat reads tracker then calls ai_set_initiative', async () => {
+    const tracker = { active: false, round: 1, activeCombatantId: null, combatants: [{ id: 'c1', name: 'Goblin', initiative: 14 }] }
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: tracker, error: null } as RpcResult)   // ai_get_combat
+      .mockResolvedValueOnce({ data: { ...tracker, active: true, activeCombatantId: 'c1' }, error: null } as RpcResult) // ai_set_initiative
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'start_combat', arguments: {} }, id: 30 }),
+    )
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    expect(mockRpc).toHaveBeenCalledWith('ai_get_combat', expect.objectContaining({ p_token_hash: expect.any(String) }))
+    expect(mockRpc).toHaveBeenCalledWith('ai_set_initiative', expect.objectContaining({
+      p_token_hash: expect.any(String),
+      p_op:         'start_combat',
+      p_tracker:    expect.objectContaining({ active: true }),
+    }))
+  })
+
+  it('tools/call end_combat reads tracker then calls ai_set_initiative', async () => {
+    const tracker = { active: true, round: 3, activeCombatantId: 'c1', combatants: [{ id: 'c1', name: 'Goblin', initiative: 14 }] }
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: tracker, error: null } as RpcResult)
+      .mockResolvedValueOnce({ data: { ...tracker, active: false, activeCombatantId: null, round: 1 }, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'end_combat', arguments: {} }, id: 31 }),
+    )
+    await handleRequest(req, db)
+    expect(mockRpc).toHaveBeenCalledWith('ai_set_initiative', expect.objectContaining({
+      p_op:     'end_combat',
+      p_tracker: expect.objectContaining({ active: false }),
+    }))
+  })
+
+  it('tools/call next_turn reads tracker then calls ai_set_initiative', async () => {
+    const tracker = { active: true, round: 1, activeCombatantId: 'c1', combatants: [{ id: 'c1', name: 'A', initiative: 20 }, { id: 'c2', name: 'B', initiative: 10 }] }
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: tracker, error: null } as RpcResult)
+      .mockResolvedValueOnce({ data: { ...tracker, activeCombatantId: 'c2' }, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'next_turn', arguments: {} }, id: 32 }),
+    )
+    await handleRequest(req, db)
+    expect(mockRpc).toHaveBeenCalledWith('ai_set_initiative', expect.objectContaining({ p_op: 'next_turn' }))
+  })
+
+  it('tools/call prev_turn reads tracker then calls ai_set_initiative', async () => {
+    const tracker = { active: true, round: 2, activeCombatantId: 'c2', combatants: [{ id: 'c1', name: 'A', initiative: 20 }, { id: 'c2', name: 'B', initiative: 10 }] }
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: tracker, error: null } as RpcResult)
+      .mockResolvedValueOnce({ data: { ...tracker, activeCombatantId: 'c1' }, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'prev_turn', arguments: {} }, id: 33 }),
+    )
+    await handleRequest(req, db)
+    expect(mockRpc).toHaveBeenCalledWith('ai_set_initiative', expect.objectContaining({ p_op: 'prev_turn' }))
+  })
+
+  it('tools/call add_combatant calls ai_get_combat then ai_set_initiative', async () => {
+    const tracker = { active: false, round: 1, activeCombatantId: null, combatants: [] }
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: tracker, error: null } as RpcResult)
+      .mockResolvedValueOnce({ data: tracker, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'add_combatant', arguments: { name: 'Goblin', initiative: 14, hp_current: 7 } }, id: 34 }),
+    )
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    const setCall = mockRpc.mock.calls.find(c => c[0] === 'ai_set_initiative')
+    expect(setCall).toBeDefined()
+    const setArgs = setCall![1] as Record<string, unknown>
+    expect(setArgs['p_op']).toBe('add_combatant')
+    const tracker2 = setArgs['p_tracker'] as { combatants: { name: string; initiative: number; hp?: { current: number; max: number } }[] }
+    expect(tracker2.combatants).toHaveLength(1)
+    expect(tracker2.combatants[0]!.name).toBe('Goblin')
+    expect(tracker2.combatants[0]!.initiative).toBe(14)
+    expect(tracker2.combatants[0]!.hp).toEqual({ current: 7, max: 7 })
+  })
+
+  it('tools/call add_combatant sets error 400 when name is missing', async () => {
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'add_combatant', arguments: { initiative: 14 } }, id: 35 }),
+    )
+    const res = await handleRequest(req, makeDb())
+    expect(res.status).toBe(200)
+    const body = await res.json() as { error: { code: number } }
+    expect(body.error.code).toBe(400)
+  })
+
+  it('tools/call add_combatant sets error 400 when initiative is missing', async () => {
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'add_combatant', arguments: { name: 'Goblin' } }, id: 36 }),
+    )
+    const res = await handleRequest(req, makeDb())
+    expect(res.status).toBe(200)
+    const body = await res.json() as { error: { code: number } }
+    expect(body.error.code).toBe(400)
+  })
+
+  it('tools/call add_combatant uses hp_max separately when provided', async () => {
+    const tracker = { active: false, round: 1, activeCombatantId: null, combatants: [] }
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: tracker, error: null } as RpcResult)
+      .mockResolvedValueOnce({ data: tracker, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'add_combatant', arguments: { name: 'Troll', initiative: 10, hp_current: 50, hp_max: 84 } }, id: 37 }),
+    )
+    await handleRequest(req, db)
+    const setCall = mockRpc.mock.calls.find(c => c[0] === 'ai_set_initiative')!
+    const p = (setCall[1] as Record<string, unknown>)['p_tracker'] as { combatants: { hp?: { current: number; max: number } }[] }
+    expect(p.combatants[0]!.hp).toEqual({ current: 50, max: 84 })
+  })
+
+  it('tools/call remove_combatant calls ai_set_initiative with p_op=remove_combatant', async () => {
+    const tracker = { active: false, round: 1, activeCombatantId: null, combatants: [{ id: 'c1', name: 'Goblin', initiative: 14 }] }
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: tracker, error: null } as RpcResult)
+      .mockResolvedValueOnce({ data: { ...tracker, combatants: [] }, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'remove_combatant', arguments: { combatant_id: 'c1' } }, id: 38 }),
+    )
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    expect(mockRpc).toHaveBeenCalledWith('ai_set_initiative', expect.objectContaining({ p_op: 'remove_combatant' }))
+  })
+
+  it('tools/call remove_combatant sets error 404 when combatant not found', async () => {
+    const tracker = { active: false, round: 1, activeCombatantId: null, combatants: [{ id: 'c1', name: 'Goblin', initiative: 14 }] }
+    const mockRpc = vi.fn().mockResolvedValueOnce({ data: tracker, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'remove_combatant', arguments: { combatant_id: 'nonexistent' } }, id: 39 }),
+    )
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    const body = await res.json() as { error: { code: number } }
+    expect(body.error.code).toBe(404)
+  })
+
+  it('tools/call remove_combatant sets error 400 when combatant_id missing', async () => {
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'remove_combatant', arguments: {} }, id: 40 }),
+    )
+    const res = await handleRequest(req, makeDb())
+    expect(res.status).toBe(200)
+    const body = await res.json() as { error: { code: number } }
+    expect(body.error.code).toBe(400)
+  })
+
+  it('tools/call set_combatant_hp calls ai_set_initiative with updated hp', async () => {
+    const tracker = { active: true, round: 1, activeCombatantId: 'c1', combatants: [{ id: 'c1', name: 'Goblin', initiative: 14, hp: { current: 7, max: 7 } }] }
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: tracker, error: null } as RpcResult)
+      .mockResolvedValueOnce({ data: tracker, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'set_combatant_hp', arguments: { combatant_id: 'c1', current: 4 } }, id: 41 }),
+    )
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    const setCall = mockRpc.mock.calls.find(c => c[0] === 'ai_set_initiative')!
+    const p = (setCall[1] as Record<string, unknown>)['p_tracker'] as { combatants: { hp?: { current: number; max: number } }[] }
+    expect(p.combatants[0]!.hp).toEqual({ current: 4, max: 7 })
+  })
+
+  it('tools/call set_combatant_hp uses max from args when provided', async () => {
+    const tracker = { active: true, round: 1, activeCombatantId: 'c1', combatants: [{ id: 'c1', name: 'Goblin', initiative: 14, hp: { current: 7, max: 7 } }] }
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: tracker, error: null } as RpcResult)
+      .mockResolvedValueOnce({ data: tracker, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'set_combatant_hp', arguments: { combatant_id: 'c1', current: 10, max: 20 } }, id: 42 }),
+    )
+    await handleRequest(req, db)
+    const setCall = mockRpc.mock.calls.find(c => c[0] === 'ai_set_initiative')!
+    const p = (setCall[1] as Record<string, unknown>)['p_tracker'] as { combatants: { hp?: { current: number; max: number } }[] }
+    expect(p.combatants[0]!.hp).toEqual({ current: 10, max: 20 })
+  })
+
+  it('tools/call set_combatant_hp sets error 404 when combatant not found', async () => {
+    const tracker = { active: false, round: 1, activeCombatantId: null, combatants: [] }
+    const mockRpc = vi.fn().mockResolvedValueOnce({ data: tracker, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'set_combatant_hp', arguments: { combatant_id: 'x', current: 5 } }, id: 43 }),
+    )
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    const body = await res.json() as { error: { code: number } }
+    expect(body.error.code).toBe(404)
+  })
+
+  it('tools/call set_combatant_hp sets error 400 when current is missing', async () => {
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'set_combatant_hp', arguments: { combatant_id: 'c1' } }, id: 44 }),
+    )
+    const res = await handleRequest(req, makeDb())
+    expect(res.status).toBe(200)
+    const body = await res.json() as { error: { code: number } }
+    expect(body.error.code).toBe(400)
+  })
+
+  it('tools/call unknown tool sets JSON-RPC error code 404', async () => {
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'unknown_tool', arguments: {} }, id: 10 }),
+    )
+    const res = await handleRequest(req, makeDb())
+    expect(res.status).toBe(200)
+    const body = await res.json() as { error: { code: number } }
+    expect(body.error.code).toBe(404)
+  })
+
+  it('unknown method returns -32601 error', async () => {
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'nonexistent', id: 11 }),
+    )
+    const res = await handleRequest(req, makeDb())
+    expect(res.status).toBe(200)  // JSON-RPC errors return 200 with error field
+    const body = await res.json() as { error: { code: number } }
+    expect(body.error.code).toBe(-32601)
+  })
+
+  it('tools/call with no name returns -32602 error', async () => {
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { arguments: {} }, id: 12 }),
+    )
+    const res = await handleRequest(req, makeDb())
+    const body = await res.json() as { error: { code: number } }
+    expect(body.error.code).toBe(-32602)
+  })
+
+  it('tools/call result wraps data in content array', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({ data: { name: 'Camp' }, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'get_campaign', arguments: {} }, id: 4 }),
+    )
+    const res = await handleRequest(req, db)
+    const body = await res.json() as { result: { content: { type: string; text: string }[] } }
+    expect(body.result.content[0]?.type).toBe('text')
+    expect(body.result.content[0]?.text).toContain('Camp')
+  })
+
+  it('DB error TBT_UNAUTHORIZED sets JSON-RPC error code 401', async () => {
+    // MCP always returns HTTP 200; the status code lives in the JSON-RPC error body.
+    const mockRpc = vi.fn().mockResolvedValue({ data: null, error: { message: 'TBT_UNAUTHORIZED' } } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'get_campaign', arguments: {} }, id: 1 }),
+    )
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    const body = await res.json() as { error: { code: number } }
+    expect(body.error.code).toBe(401)
+  })
+
+  it('DB error TBT_RATE_LIMITED sets JSON-RPC error code 429', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({ data: null, error: { message: 'TBT_RATE_LIMITED' } } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'get_campaign', arguments: {} }, id: 1 }),
+    )
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    const body = await res.json() as { error: { code: number } }
+    expect(body.error.code).toBe(429)
+  })
+})
+
+// ── REST /v1/ ─────────────────────────────────────────────────────────────────
+
+describe('REST /v1/', () => {
+  it('GET /v1/campaign calls get_campaign tool', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({ data: { name: 'Camp' }, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/v1/campaign', 'GET', withToken(VALID_TOKEN))
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    expect(mockRpc).toHaveBeenCalledWith('ai_get_campaign', expect.objectContaining({ p_token_hash: expect.any(String) }))
+  })
+
+  it('GET /v1/maps calls list_maps tool', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({ data: [], error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/v1/maps', 'GET', withToken(VALID_TOKEN))
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    expect(mockRpc).toHaveBeenCalledWith('ai_list_maps', expect.any(Object))
+  })
+
+  it('GET /v1/maps/:id calls get_map tool', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({ data: { id: 'map-5' }, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/v1/maps/map-5', 'GET', withToken(VALID_TOKEN))
+    await handleRequest(req, db)
+    expect(mockRpc).toHaveBeenCalledWith('ai_get_map', expect.objectContaining({ p_map_id: 'map-5' }))
+  })
+
+  it('GET /v1/combat calls get_combat tool', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({ data: { round: 2 }, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/v1/combat', 'GET', withToken(VALID_TOKEN))
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    expect(mockRpc).toHaveBeenCalledWith('ai_get_combat', expect.any(Object))
+  })
+
+  it('GET /v1/characters calls list_characters tool', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({ data: [], error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/v1/characters', 'GET', withToken(VALID_TOKEN))
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    expect(mockRpc).toHaveBeenCalledWith('ai_list_characters', expect.any(Object))
+  })
+
+  it('GET /v1/unknown returns 404', async () => {
+    const req = makeRequest('/v1/unknown', 'GET', withToken(VALID_TOKEN))
+    const res = await handleRequest(req, makeDb())
+    expect(res.status).toBe(404)
+  })
+
+  it('POST /v1/campaign returns 405', async () => {
+    const req = makeRequest('/v1/campaign', 'POST', withToken(VALID_TOKEN), '{}')
+    const res = await handleRequest(req, makeDb())
+    expect(res.status).toBe(405)
+  })
+
+  it('REST result wrapped in {data:...}', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({ data: { name: 'Camp' }, error: null } as RpcResult)
+    const req = makeRequest('/v1/campaign', 'GET', withToken(VALID_TOKEN))
+    const res = await handleRequest(req, makeDb({ rpc: mockRpc }))
+    const body = await res.json() as { data: { name: string } }
+    expect(body.data).toEqual({ name: 'Camp' })
+  })
+
+  it('REST maps TBT_FORBIDDEN to 403', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({ data: null, error: { message: 'TBT_FORBIDDEN' } } as RpcResult)
+    const req = makeRequest('/v1/campaign', 'GET', withToken(VALID_TOKEN))
+    const res = await handleRequest(req, makeDb({ rpc: mockRpc }))
+    expect(res.status).toBe(403)
+  })
+
+  it('POST /v1/maps/:id/publish calls publish_map tool', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({ data: { id: 'map-5', published: true }, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/v1/maps/map-5/publish', 'POST', withToken(VALID_TOKEN), JSON.stringify({ published: true }))
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    expect(mockRpc).toHaveBeenCalledWith('ai_publish_map', expect.objectContaining({
+      p_map_id:    'map-5',
+      p_published: true,
+    }))
+  })
+
+  it('POST /v1/maps/:id/fog calls set_fog tool', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({ data: { mapId: 'map-5', enabled: true, revealedCount: 0 }, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/v1/maps/map-5/fog', 'POST', withToken(VALID_TOKEN), JSON.stringify({ enabled: true, reveal: 'none' }))
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    expect(mockRpc).toHaveBeenCalledWith('ai_set_fog', expect.objectContaining({
+      p_map_id:  'map-5',
+      p_enabled: true,
+      p_reveal:  'none',
+    }))
+  })
+
+  // ── Combat REST routes (Fatia 3) ───────────────────────────────────────────
+
+  it('POST /v1/combat/start calls start_combat tool', async () => {
+    const tracker = { active: false, round: 1, activeCombatantId: null, combatants: [{ id: 'c1', name: 'Goblin', initiative: 14 }] }
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: tracker, error: null } as RpcResult)
+      .mockResolvedValueOnce({ data: { ...tracker, active: true, activeCombatantId: 'c1' }, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/v1/combat/start', 'POST', withToken(VALID_TOKEN))
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    expect(mockRpc).toHaveBeenCalledWith('ai_set_initiative', expect.objectContaining({ p_op: 'start_combat' }))
+  })
+
+  it('POST /v1/combat/end calls end_combat tool', async () => {
+    const tracker = { active: true, round: 3, activeCombatantId: 'c1', combatants: [{ id: 'c1', name: 'Goblin', initiative: 14 }] }
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: tracker, error: null } as RpcResult)
+      .mockResolvedValueOnce({ data: { ...tracker, active: false, activeCombatantId: null, round: 1 }, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/v1/combat/end', 'POST', withToken(VALID_TOKEN))
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    expect(mockRpc).toHaveBeenCalledWith('ai_set_initiative', expect.objectContaining({ p_op: 'end_combat' }))
+  })
+
+  it('POST /v1/combat/next-turn calls next_turn tool', async () => {
+    const tracker = { active: true, round: 1, activeCombatantId: 'c1', combatants: [{ id: 'c1', name: 'A', initiative: 20 }, { id: 'c2', name: 'B', initiative: 10 }] }
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: tracker, error: null } as RpcResult)
+      .mockResolvedValueOnce({ data: { ...tracker, activeCombatantId: 'c2' }, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/v1/combat/next-turn', 'POST', withToken(VALID_TOKEN))
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    expect(mockRpc).toHaveBeenCalledWith('ai_set_initiative', expect.objectContaining({ p_op: 'next_turn' }))
+  })
+
+  it('POST /v1/combat/prev-turn calls prev_turn tool', async () => {
+    const tracker = { active: true, round: 2, activeCombatantId: 'c2', combatants: [{ id: 'c1', name: 'A', initiative: 20 }, { id: 'c2', name: 'B', initiative: 10 }] }
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: tracker, error: null } as RpcResult)
+      .mockResolvedValueOnce({ data: { ...tracker, activeCombatantId: 'c1' }, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/v1/combat/prev-turn', 'POST', withToken(VALID_TOKEN))
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    expect(mockRpc).toHaveBeenCalledWith('ai_set_initiative', expect.objectContaining({ p_op: 'prev_turn' }))
+  })
+
+  it('POST /v1/combat/combatants calls add_combatant tool', async () => {
+    const tracker = { active: false, round: 1, activeCombatantId: null, combatants: [] }
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: tracker, error: null } as RpcResult)
+      .mockResolvedValueOnce({ data: tracker, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/v1/combat/combatants', 'POST', withToken(VALID_TOKEN), JSON.stringify({ name: 'Goblin', initiative: 14 }))
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    expect(mockRpc).toHaveBeenCalledWith('ai_set_initiative', expect.objectContaining({ p_op: 'add_combatant' }))
+  })
+
+  it('DELETE /v1/combat/combatants/:id calls remove_combatant tool', async () => {
+    const tracker = { active: false, round: 1, activeCombatantId: null, combatants: [{ id: 'c1', name: 'Goblin', initiative: 14 }] }
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: tracker, error: null } as RpcResult)
+      .mockResolvedValueOnce({ data: { ...tracker, combatants: [] }, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/v1/combat/combatants/c1', 'DELETE', withToken(VALID_TOKEN))
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    expect(mockRpc).toHaveBeenCalledWith('ai_set_initiative', expect.objectContaining({ p_op: 'remove_combatant' }))
+  })
+
+  it('PATCH /v1/combat/combatants/:id/hp calls set_combatant_hp tool', async () => {
+    const tracker = { active: true, round: 1, activeCombatantId: 'c1', combatants: [{ id: 'c1', name: 'Goblin', initiative: 14, hp: { current: 7, max: 7 } }] }
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: tracker, error: null } as RpcResult)
+      .mockResolvedValueOnce({ data: tracker, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/v1/combat/combatants/c1/hp', 'PATCH', withToken(VALID_TOKEN), JSON.stringify({ current: 4 }))
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    expect(mockRpc).toHaveBeenCalledWith('ai_set_initiative', expect.objectContaining({ p_op: 'set_combatant_hp' }))
+  })
+})
+
+// ── Preset tools (Fatia 4) ────────────────────────────────────────────────────
+
+describe('list_presets tool', () => {
+  it('MCP list_presets calls ai_list_presets RPC', async () => {
+    const presets = [{ id: 'pr-1', label: 'Goblin', color: '#c0392b', size: 1, hasImage: true, defaultHp: 7 }]
+    const mockRpc = vi.fn().mockResolvedValue({ data: presets, error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'list_presets', arguments: {} }, id: 1 }),
+    )
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    expect(mockRpc).toHaveBeenCalledWith('ai_list_presets', expect.objectContaining({ p_token_hash: expect.any(String) }))
+  })
+
+  it('REST GET /v1/presets calls ai_list_presets', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({ data: [], error: null } as RpcResult)
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/v1/presets', 'GET', withToken(VALID_TOKEN))
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    expect(mockRpc).toHaveBeenCalledWith('ai_list_presets', expect.any(Object))
+  })
+})
+
+describe('place_preset tool', () => {
+  const PRESET = {
+    id: 'pr-1',
+    campaignId: 'camp-1',
+    label: 'Goblin',
+    color: '#c0392b',
+    size: 1,
+    imagePath: 'camp-1/presets/pr-1.png',
+    defaultHp: 7,
+  }
+  const EMPTY_MAP = { tokens: [], areas: [], markers: [] }
+  const TOKEN_RESULT = { id: 'tok-new', label: 'Goblin', color: '#c0392b', size: 1 }
+
+  it('orchestrates get_preset → get_map → create_token → storage.copy → set_token_image when preset has image (no existing)', async () => {
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: PRESET,       error: null } as RpcResult) // ai_get_preset
+      .mockResolvedValueOnce({ data: EMPTY_MAP,    error: null } as RpcResult) // ai_get_map (no existing)
+      .mockResolvedValueOnce({ data: TOKEN_RESULT, error: null } as RpcResult) // ai_create_token
+      .mockResolvedValueOnce({ data: { id: 'tok-new', imagePath: 'camp-1/tokens/tok-new.png' }, error: null } as RpcResult) // ai_set_token_image
+    const mockCopy = vi.fn().mockResolvedValue({ error: null })
+    const db = makeDb({
+      rpc: mockRpc,
+      storage: { from: vi.fn().mockReturnValue({ copy: mockCopy }) },
+    })
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'place_preset', arguments: { map_id: 'map-1', preset_id: 'pr-1', x: 100, y: 200 } }, id: 2 }),
+    )
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+
+    // Step 1: get_preset
+    expect(mockRpc).toHaveBeenNthCalledWith(1, 'ai_get_preset', expect.objectContaining({ p_preset_id: 'pr-1' }))
+    // Step 2: get_map for auto-numbering
+    expect(mockRpc).toHaveBeenNthCalledWith(2, 'ai_get_map', expect.objectContaining({ p_map_id: 'map-1' }))
+    // Step 3: create_token with preset attributes (first placement → label unchanged)
+    expect(mockRpc).toHaveBeenNthCalledWith(3, 'ai_create_token', expect.objectContaining({
+      p_map_id: 'map-1', p_x: 100, p_y: 200, p_label: 'Goblin', p_color: '#c0392b', p_size: 1, p_hp_max: 7,
+    }))
+    // Step 4: storage copy
+    expect(mockCopy).toHaveBeenCalledWith('camp-1/presets/pr-1.png', 'camp-1/tokens/tok-new.png')
+    // Step 5: set_token_image
+    expect(mockRpc).toHaveBeenNthCalledWith(4, 'ai_set_token_image', expect.objectContaining({
+      p_token_id: 'tok-new', p_image_path: 'camp-1/tokens/tok-new.png',
+    }))
+  })
+
+  it('skips copy and set_token_image when preset has no image', async () => {
+    const presetNoImage = { ...PRESET, imagePath: null }
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: presetNoImage, error: null } as RpcResult) // ai_get_preset
+      .mockResolvedValueOnce({ data: EMPTY_MAP,     error: null } as RpcResult) // ai_get_map
+      .mockResolvedValueOnce({ data: TOKEN_RESULT,  error: null } as RpcResult) // ai_create_token
+    const mockCopy = vi.fn()
+    const db = makeDb({
+      rpc: mockRpc,
+      storage: { from: vi.fn().mockReturnValue({ copy: mockCopy }) },
+    })
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'place_preset', arguments: { map_id: 'map-1', preset_id: 'pr-1', x: 0, y: 0 } }, id: 3 }),
+    )
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    expect(mockCopy).not.toHaveBeenCalled()
+    // 3 RPC calls: get_preset + get_map + create_token (no set_token_image)
+    expect(mockRpc).toHaveBeenCalledTimes(3)
+  })
+
+  // ── Auto-numbering ───────────────────────────────────────────────────────────
+
+  it('second placement: renames existing "Goblin" → "Goblin 1" and creates "Goblin 2"', async () => {
+    const existingToken = { id: 'tok-existing', label: 'Goblin', x: 50, y: 50 }
+    const mapWithGoblin = { tokens: [existingToken] }
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: { ...PRESET, imagePath: null }, error: null } as RpcResult) // ai_get_preset
+      .mockResolvedValueOnce({ data: mapWithGoblin, error: null } as RpcResult) // ai_get_map
+      .mockResolvedValueOnce({ data: { id: 'tok-existing', label: 'Goblin 1' }, error: null } as RpcResult) // ai_update_token (rename)
+      .mockResolvedValueOnce({ data: { id: 'tok-new', label: 'Goblin 2' }, error: null } as RpcResult) // ai_create_token
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'place_preset', arguments: { map_id: 'map-1', preset_id: 'pr-1', x: 0, y: 0 } }, id: 4 }),
+    )
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+
+    // Rename call: existing "Goblin" → "Goblin 1"
+    expect(mockRpc).toHaveBeenNthCalledWith(3, 'ai_update_token', expect.objectContaining({
+      p_token_id: 'tok-existing', p_patch: { label: 'Goblin 1' },
+    }))
+    // Create token with label "Goblin 2"
+    expect(mockRpc).toHaveBeenNthCalledWith(4, 'ai_create_token', expect.objectContaining({
+      p_label: 'Goblin 2',
+    }))
+  })
+
+  it('third placement: "Goblin 1" + "Goblin 2" on map → no rename, creates "Goblin 3"', async () => {
+    const mapWith12 = { tokens: [
+      { id: 'tok-1', label: 'Goblin 1' },
+      { id: 'tok-2', label: 'Goblin 2' },
+    ] }
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: { ...PRESET, imagePath: null }, error: null } as RpcResult) // ai_get_preset
+      .mockResolvedValueOnce({ data: mapWith12,                     error: null } as RpcResult) // ai_get_map
+      .mockResolvedValueOnce({ data: { id: 'tok-new', label: 'Goblin 3' }, error: null } as RpcResult) // ai_create_token
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'place_preset', arguments: { map_id: 'map-1', preset_id: 'pr-1', x: 0, y: 0 } }, id: 5 }),
+    )
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    // No ai_update_token call
+    expect(mockRpc).toHaveBeenCalledTimes(3)
+    expect(mockRpc).toHaveBeenNthCalledWith(3, 'ai_create_token', expect.objectContaining({
+      p_label: 'Goblin 3',
+    }))
+  })
+
+  // ── Validation ───────────────────────────────────────────────────────────────
+
+  it('returns 400 when map_id is missing', async () => {
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'place_preset', arguments: { preset_id: 'pr-1', x: 0, y: 0 } }, id: 6 }),
+    )
+    const res = await handleRequest(req, makeDb())
+    expect(res.status).toBe(200)
+    const body = await res.json() as { error: { code: number } }
+    expect(body.error.code).toBe(400)
+  })
+
+  it('returns 400 when preset_id is missing', async () => {
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'place_preset', arguments: { map_id: 'map-1', x: 0, y: 0 } }, id: 7 }),
+    )
+    const res = await handleRequest(req, makeDb())
+    expect(res.status).toBe(200)
+    const body = await res.json() as { error: { code: number } }
+    expect(body.error.code).toBe(400)
+  })
+
+  it('returns 400 when x is not a number', async () => {
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'place_preset', arguments: { map_id: 'map-1', preset_id: 'pr-1', x: 'bad', y: 0 } }, id: 8 }),
+    )
+    const res = await handleRequest(req, makeDb())
+    expect(res.status).toBe(200)
+    const body = await res.json() as { error: { code: number } }
+    expect(body.error.code).toBe(400)
+  })
+
+  it('REST POST /v1/presets/:id/place calls place_preset', async () => {
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: { ...PRESET, imagePath: null }, error: null } as RpcResult) // ai_get_preset
+      .mockResolvedValueOnce({ data: EMPTY_MAP,                      error: null } as RpcResult) // ai_get_map
+      .mockResolvedValueOnce({ data: TOKEN_RESULT, error: null } as RpcResult)                   // ai_create_token
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/v1/presets/pr-1/place', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ map_id: 'map-1', x: 10, y: 20 }),
+    )
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    expect(mockRpc).toHaveBeenCalledWith('ai_get_preset', expect.objectContaining({ p_preset_id: 'pr-1' }))
+    expect(mockRpc).toHaveBeenCalledWith('ai_create_token', expect.objectContaining({ p_map_id: 'map-1' }))
+  })
+
+  it('propagates TBT_FORBIDDEN when preset belongs to another campaign', async () => {
+    const mockRpc = vi.fn().mockResolvedValueOnce({
+      data: null,
+      error: { message: 'TBT_FORBIDDEN: preset not in this campaign' },
+    } as RpcResult)
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'place_preset', arguments: { map_id: 'map-1', preset_id: 'pr-other', x: 0, y: 0 } }, id: 9 }),
+    )
+    const res = await handleRequest(req, makeDb({ rpc: mockRpc }))
+    expect(res.status).toBe(200)
+    const body = await res.json() as { error: { code: number } }
+    expect(body.error.code).toBe(403)
+  })
+})

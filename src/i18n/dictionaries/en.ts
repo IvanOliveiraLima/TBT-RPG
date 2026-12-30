@@ -1053,6 +1053,42 @@ const en = {
   // ── Help hints ───────────────────────────────────────────────────────────────
   'help.aria_open': 'Show help',
 
+  // ── AI Agent Tokens ───────────────────────────────────────────────────────────
+  'ai_token.section_title':   'AI Integration',
+  'ai_token.section_hint':    'Create tokens so AI agents can read campaign data via MCP or REST.',
+  'ai_token.name_label':      'Token name',
+  'ai_token.name_placeholder':'e.g. Claude Desktop',
+  'ai_token.scope_label':     'Scope',
+  'ai_token.scope_read':      'read',
+  'ai_token.create_btn':      'Create token',
+  'ai_token.creating':        'Creating…',
+  'ai_token.empty':           'No tokens yet.',
+  'ai_token.load_error':      'Failed to load tokens.',
+  'ai_token.error_create_failed':     'Failed to create token.',
+  'ai_token.error_not_authenticated': 'Not authenticated.',
+  'ai_token.error_unknown':           'Unexpected error.',
+  'ai_token.reveal_title':    'Token created — copy it now',
+  'ai_token.reveal_hint':     'This is the only time the token is shown. Store it safely.',
+  'ai_token.copy_btn':        'Copy',
+  'ai_token.copied':          'Copied!',
+  'ai_token.reveal_dismiss':  'I saved it',
+  'ai_token.endpoint_label':  'MCP endpoint',
+  'ai_token.created_on':      'Created',
+  'ai_token.last_used':       'Last used',
+  'ai_token.revoked':         'Revoked',
+  'ai_token.revoke_btn':      'Revoke',
+  'ai_token.revoke_confirm':  'Confirm revoke',
+  'ai_token.audit_title':     'Audit log',
+  'ai_token.audit_empty':     'No recent activity.',
+  'ai_token.scope_read_write':    'Read + write',
+  'ai_token.scope_write_warning': 'Write scope lets the agent modify the campaign (place, move, edit and remove tokens).',
+  'ai_token.connect_title':        'How to connect',
+  'ai_token.connect_rest':         'REST base (alternative)',
+  'ai_token.connect_auth':         'Authentication',
+  'ai_token.connect_auth_hint':    'The token is shown only once at creation. If lost, create a new one.',
+  'ai_token.connect_transport':    'MCP Streamable HTTP — paste the endpoint into an MCP client (e.g. Claude Desktop) with the Authorization header above.',
+  'ai_token.connect_copy_config':  'Copy configuration',
+
 } as const;
 
 export default en;

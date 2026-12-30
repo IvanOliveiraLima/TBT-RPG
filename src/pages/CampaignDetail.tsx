@@ -20,6 +20,7 @@ import { ConfirmRemoveMemberModal } from '@/components/campaigns/ConfirmRemoveMe
 import { ConfirmTransferOwnershipModal } from '@/components/campaigns/ConfirmTransferOwnershipModal'
 import { CampaignMapsSection } from '@/components/campaigns/CampaignMapsSection'
 import { TokenPresetsSection } from '@/components/campaigns/TokenPresetsSection'
+import { AiTokenSection } from '@/components/campaigns/AiTokenSection'
 import { CampaignRollLog } from '@/components/campaigns/CampaignRollLog'
 import { HelpHint } from '@/components/HelpHint'
 import { DicePanel } from '@/components/dice/DicePanel'
@@ -543,6 +544,13 @@ export default function CampaignDetail() {
         {id && (
           <div style={{ gridColumn: '1 / -1' }}>
             <CampaignRollLog campaignId={id} isMaster={isMaster} />
+          </div>
+        )}
+
+        {/* AI Integration — master only, full width, foot of page */}
+        {id && isMaster && (
+          <div style={{ gridColumn: '1 / -1' }}>
+            <AiTokenSection campaignId={id} />
           </div>
         )}
 

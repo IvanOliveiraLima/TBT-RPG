@@ -1,0 +1,253 @@
+# ai-gateway — TBT-RPG Edge Function
+
+Gateway de IA para o mestre: expõe o estado da campanha via **MCP Streamable HTTP** e **REST**.
+
+## Autenticação
+
+Token por campanha, gerado na UI (Ajustes da campanha → Integração com IA).
+
+```
+Authorization: Bearer tbt_<token>
+```
+
+O token é gerado uma única vez e mostrado ao usuário; apenas o hash SHA-256 é armazenado.
+
+## Transportes
+
+### MCP Streamable HTTP (stateless)
+
+```
+POST https://<project>.supabase.co/functions/v1/ai-gateway/mcp
+Content-Type: application/json
+Authorization: Bearer tbt_...
+```
+
+Métodos suportados: `initialize`, `ping`, `tools/list`, `tools/call`
+
+### REST
+
+```
+GET    /functions/v1/ai-gateway/v1/campaign
+GET    /functions/v1/ai-gateway/v1/maps
+GET    /functions/v1/ai-gateway/v1/maps/:id
+GET    /functions/v1/ai-gateway/v1/combat
+GET    /functions/v1/ai-gateway/v1/characters
+GET    /functions/v1/ai-gateway/v1/presets
+
+POST   /functions/v1/ai-gateway/v1/tokens                        → create_token     (escopo write)
+POST   /functions/v1/ai-gateway/v1/tokens/:id/move               → move_token       (escopo write)
+PATCH  /functions/v1/ai-gateway/v1/tokens/:id                    → update_token     (escopo write)
+DELETE /functions/v1/ai-gateway/v1/tokens/:id                    → delete_token     (escopo write)
+POST   /functions/v1/ai-gateway/v1/maps/:id/publish              → publish_map      (escopo write)
+POST   /functions/v1/ai-gateway/v1/maps/:id/fog                  → set_fog          (escopo write)
+POST   /functions/v1/ai-gateway/v1/combat/start                  → start_combat     (escopo write)
+POST   /functions/v1/ai-gateway/v1/combat/end                    → end_combat       (escopo write)
+POST   /functions/v1/ai-gateway/v1/combat/next-turn              → next_turn        (escopo write)
+POST   /functions/v1/ai-gateway/v1/combat/prev-turn              → prev_turn        (escopo write)
+POST   /functions/v1/ai-gateway/v1/combat/combatants             → add_combatant    (escopo write)
+DELETE /functions/v1/ai-gateway/v1/combat/combatants/:id         → remove_combatant (escopo write)
+PATCH  /functions/v1/ai-gateway/v1/combat/combatants/:id/hp      → set_combatant_hp (escopo write)
+POST   /functions/v1/ai-gateway/v1/presets/:id/place             → place_preset     (escopo write)
+```
+
+### Health
+
+```
+GET /functions/v1/ai-gateway/health
+```
+
+Não requer token. Resposta: `{"ok":true,"service":"ai-gateway"}`
+
+## Ferramentas MCP
+
+| Ferramenta          | Escopo  | Descrição |
+|---------------------|---------|-----------|
+| `get_campaign`      | `read`  | Nome, descrição, número de membros e mapas, mapa publicado ativo |
+| `list_maps`         | `read`  | Todos os mapas da campanha (id, nome, publicado, dimensões, grade) |
+| `get_map`           | `read`  | Mapa específico + tokens, áreas, marcadores, contagem de células de névoa reveladas |
+| `get_combat`        | `read`  | Tracker de iniciativa: combatentes, HP, turno ativo, rodada |
+| `list_characters`   | `read`  | Personagens vinculados à campanha |
+| `create_token`      | `write` | Coloca um novo token no mapa (`map_id`, `x`, `y`; opcional: `label`, `color`, `size`, `character_id`) |
+| `move_token`        | `write` | Move token existente (`token_id`, `x`, `y`) |
+| `update_token`      | `write` | Atualiza atributos do token (`token_id`, `patch`: label/color/size/conditions/characterId/hpMax) |
+| `delete_token`      | `write` | Remove token do mapa (`token_id`) |
+| `publish_map`       | `write` | Publica ou esconde um mapa (`map_id`, `published: boolean`) — efeito imediato para todos os viewers |
+| `set_fog`           | `write` | Controla fog of war de um mapa (`map_id`; opcional: `enabled: boolean`, `reveal: "all"\|"none"`) |
+| `start_combat`      | `write` | Inicia o combate: ordena combatentes por iniciativa (decrescente), round=1, ativa o de maior iniciativa |
+| `end_combat`        | `write` | Encerra o combate: limpa combatente ativo e reseta round para 1; mantém a lista de combatentes |
+| `next_turn`         | `write` | Avança para o próximo combatente em ordem de iniciativa. No fim da lista, volta ao primeiro e incrementa o round |
+| `prev_turn`         | `write` | Volta ao combatente anterior em ordem de iniciativa. No início da lista, vai ao último e decrementa o round (mínimo 1) |
+| `add_combatant`     | `write` | Adiciona um combatente ao tracker (`name`, `initiative`; opcional: `hp_current`, `hp_max`, `character_id`, `token_id`) |
+| `remove_combatant`  | `write` | Remove um combatente pelo id (`combatant_id`). Se era o ativo, ancora no próximo em ordem |
+| `set_combatant_hp`  | `write` | Define o HP de um combatente (`combatant_id`, `current`; opcional: `max`) |
+| `list_presets`      | `read`  | Lista os presets de token da campanha (id, label, color, size, hasImage, defaultHp) |
+| `place_preset`      | `write` | Coloca um preset no mapa com a arte dele (`map_id`, `preset_id`, `x`, `y`). Cria o token e copia a imagem do preset |
+
+> **Nota sobre auditoria:** cada operação de combate (write) gera **2 linhas de auditoria**:
+> uma de leitura (`read/get_combat`) e uma de escrita (`write/<op>`). Isso é intencional e
+> correto — não é o bug de auditoria dupla da Fatia 1 (que gerava 2 writes para 1 op).
+> O propagação para o mestre e jogadores ocorre via polling de 5s já existente, sem nenhuma
+> subscrição nova ao Supabase Realtime.
+>
+> **Nota sobre `place_preset`:** gera **até ~5 linhas de auditoria**: 1 leitura `get_preset`,
+> 1 leitura `get_map` (para auto-numeração), 1 escrita opcional `update_token` (renomeia o token
+> anterior quando é o 2º de uma família, ex.: "Goblin" → "Goblin 1"), 1 escrita `create_token`,
+> 1 escrita opcional `set_token_image`. Cada token recebe uma cópia própria da imagem do preset
+> (`{campaignId}/tokens/{tokenId}.ext`) — apagar o token remove só a imagem dele, sem afetar o preset.
+> O token aparece no mapa em ~1s (realtime existente) para o mestre e em ~5s (poll) para os jogadores.
+
+## Deploy
+
+```bash
+supabase functions deploy ai-gateway
+```
+
+A flag `verify_jwt = false` está configurada em `supabase/config.toml` — o gateway usa autenticação própria por token.
+
+## Teste com curl
+
+```bash
+BASE=https://<project>.supabase.co/functions/v1/ai-gateway
+TOKEN=tbt_<seu_token>
+
+# Health
+curl $BASE/health
+
+# MCP — initialize
+curl -X POST $BASE/mcp \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","method":"initialize","id":1}'
+
+# MCP — listar ferramentas
+curl -X POST $BASE/mcp \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","method":"tools/list","id":2}'
+
+# MCP — chamar get_campaign
+curl -X POST $BASE/mcp \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","method":"tools/call","params":{"name":"get_campaign","arguments":{}},"id":3}'
+
+# REST — leitura
+curl $BASE/v1/campaign -H "Authorization: Bearer $TOKEN"
+curl $BASE/v1/maps     -H "Authorization: Bearer $TOKEN"
+curl $BASE/v1/combat   -H "Authorization: Bearer $TOKEN"
+
+# REST — escrita (token com escopo write)
+curl -X POST $BASE/v1/tokens \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"map_id":"<uuid>","x":100,"y":200,"label":"Goblin 1","color":"#c0392b","size":1}'
+
+curl -X POST $BASE/v1/tokens/<token_id>/move \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"x":150,"y":250}'
+
+curl -X PATCH $BASE/v1/tokens/<token_id> \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"label":"Goblin 1","color":"#8e44ad","conditions":["poisoned"]}'
+
+curl -X DELETE $BASE/v1/tokens/<token_id> \
+  -H "Authorization: Bearer $TOKEN"
+
+# REST — publicar/esconder mapa (token com escopo write)
+curl -X POST $BASE/v1/maps/<map_id>/publish \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"published":true}'
+
+# REST — controlar fog of war (token com escopo write)
+# Habilitar fog e cobrir todas as células:
+curl -X POST $BASE/v1/maps/<map_id>/fog \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"enabled":true,"reveal":"none"}'
+
+# Revelar todas as células (mantém enabled atual):
+curl -X POST $BASE/v1/maps/<map_id>/fog \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"reveal":"all"}'
+
+# REST — combate (token com escopo write)
+curl -X POST $BASE/v1/combat/start \
+  -H "Authorization: Bearer $TOKEN"
+
+curl -X POST $BASE/v1/combat/end \
+  -H "Authorization: Bearer $TOKEN"
+
+curl -X POST $BASE/v1/combat/next-turn \
+  -H "Authorization: Bearer $TOKEN"
+
+curl -X POST $BASE/v1/combat/prev-turn \
+  -H "Authorization: Bearer $TOKEN"
+
+# Adicionar combatente (nome + iniciativa obrigatórios; HP opcional)
+curl -X POST $BASE/v1/combat/combatants \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"Goblin","initiative":14,"hp_current":7,"hp_max":7}'
+
+# Remover combatente
+curl -X DELETE $BASE/v1/combat/combatants/<combatant_id> \
+  -H "Authorization: Bearer $TOKEN"
+
+# Atualizar HP de um combatente
+curl -X PATCH $BASE/v1/combat/combatants/<combatant_id>/hp \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"current":4}'
+
+# REST — presets (Fatia 4)
+# Listar presets da campanha
+curl $BASE/v1/presets -H "Authorization: Bearer $TOKEN"
+
+# Colocar preset no mapa com arte (token com escopo write)
+curl -X POST $BASE/v1/presets/<preset_id>/place \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"map_id":"<uuid>","x":300,"y":250}'
+```
+
+## Configuração de cliente MCP (exemplo genérico)
+
+```json
+{
+  "mcpServers": {
+    "tbt-rpg": {
+      "type": "http",
+      "url": "https://<project>.supabase.co/functions/v1/ai-gateway/mcp",
+      "headers": {
+        "Authorization": "Bearer tbt_<seu_token>"
+      }
+    }
+  }
+}
+```
+
+## Segurança
+
+- Token `tbt_` + 32 bytes base64url; banco armazena apenas SHA-256.
+- Mostrado uma única vez; depois só o prefixo identifica (`tbt_XXXXXXXX`).
+- Revogação imediata — revalidada a cada chamada.
+- Rate limit: 60/min · 1000/dia por token.
+- Dois escopos: `read` (padrão) e `read+write` — selecionados na criação do token.
+- Ferramentas `write` retornam **403 `TBT_FORBIDDEN_SCOPE`** quando chamadas com token `read`-only.
+- Token da campanha A que tenta operar em recurso da campanha B recebe **403 `TBT_FORBIDDEN`**.
+- `campaign_id` e `user_id` vêm **do token**, nunca do corpo da requisição.
+- Revalida mestria a cada chamada — rebaixamento tem efeito imediato.
+- Audit log sem token e sem payload; retenção 90 dias.
+
+## Notas de aceite completo
+
+Testar isolamento entre campanhas e usuários requer o ambiente publicado:
+
+1. Criar dois tokens, um por campanha, com o mesmo ou diferente usuário.
+2. Verificar que o token da campanha A não lê dados da campanha B.
+3. Revogar um token e confirmar que requisições falham com 401.
+4. Rebaixar um co-mestre e confirmar que o token para de funcionar.

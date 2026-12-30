@@ -1055,6 +1055,42 @@ const pt: Record<keyof typeof en, string> = {
   // ── Help hints ───────────────────────────────────────────────────────────────
   'help.aria_open': 'Mostrar ajuda',
 
+  // ── AI Agent Tokens ───────────────────────────────────────────────────────────
+  'ai_token.section_title':   'Integração com IA',
+  'ai_token.section_hint':    'Crie tokens para que agentes de IA leiam dados da campanha via MCP ou REST.',
+  'ai_token.name_label':      'Nome do token',
+  'ai_token.name_placeholder':'ex: Claude Desktop',
+  'ai_token.scope_label':     'Escopo',
+  'ai_token.scope_read':      'leitura',
+  'ai_token.create_btn':      'Criar token',
+  'ai_token.creating':        'Criando…',
+  'ai_token.empty':           'Nenhum token ainda.',
+  'ai_token.load_error':      'Falha ao carregar tokens.',
+  'ai_token.error_create_failed':     'Falha ao criar token.',
+  'ai_token.error_not_authenticated': 'Não autenticado.',
+  'ai_token.error_unknown':           'Erro inesperado.',
+  'ai_token.reveal_title':    'Token criado — copie agora',
+  'ai_token.reveal_hint':     'Esta é a única vez que o token é exibido. Guarde-o em lugar seguro.',
+  'ai_token.copy_btn':        'Copiar',
+  'ai_token.copied':          'Copiado!',
+  'ai_token.reveal_dismiss':  'Já salvei',
+  'ai_token.endpoint_label':  'Endpoint MCP',
+  'ai_token.created_on':      'Criado em',
+  'ai_token.last_used':       'Último uso',
+  'ai_token.revoked':         'Revogado',
+  'ai_token.revoke_btn':      'Revogar',
+  'ai_token.revoke_confirm':  'Confirmar revogação',
+  'ai_token.audit_title':     'Log de auditoria',
+  'ai_token.audit_empty':     'Sem atividade recente.',
+  'ai_token.scope_read_write':    'Leitura + escrita',
+  'ai_token.scope_write_warning': 'O escopo de escrita permite que o agente modifique a campanha (posicionar, mover, editar e remover tokens).',
+  'ai_token.connect_title':        'Como conectar',
+  'ai_token.connect_rest':         'Base REST (alternativa)',
+  'ai_token.connect_auth':         'Autenticação',
+  'ai_token.connect_auth_hint':    'O token é exibido só uma vez na criação. Se perdeu, gere outro.',
+  'ai_token.connect_transport':    'MCP Streamable HTTP — cole o endpoint num cliente MCP (ex.: Claude Desktop) com o header Authorization acima.',
+  'ai_token.connect_copy_config':  'Copiar configuração',
+
 };
 
 export default pt;
