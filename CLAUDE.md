@@ -131,6 +131,11 @@ name, copying the portrait from the `character-images` bucket
 (`{ownerUserId}/{characterId}/character.ext`) to `campaign-maps`
 (`{campaignId}/tokens/{tokenId}.ext`) via download + upload (storage copy is intra-bucket);
 it rejects characters that already have a token on the map, mirroring the UI palette.
+`delete_token` also removes the token's image object from `campaign-maps`: `ai_delete_token`
+returns the deleted token's `imagePath` and the handler calls `storage.remove`, reporting
+`imageRemoved`/`imageRemovalError` (best-effort like the UI, no rollback — the row is already
+gone). If `ai_set_token_image` fails after a copy/upload in `place_preset`/`place_character`,
+the handler removes the copied object instead of orphaning it.
 
 #### Propagação ao mestre
 
@@ -153,6 +158,7 @@ supabase/sql/realtime_maps_fog.sql         — enable Realtime on campaign_maps 
 supabase/sql/ai_agent_combat_write.sql     — combat/initiative tools
 supabase/sql/ai_agent_presets.sql          — list_presets, ai_get_preset, ai_set_token_image
 supabase/sql/ai_agent_place_character.sql  — ai_get_character (place_character)
+supabase/sql/ai_agent_delete_token_image_cleanup.sql — ai_delete_token returns imagePath (storage cleanup)
 supabase/sql/ai_agent_cleanup_revoked.sql  — pg_cron job for 90-day purge of revoked tokens
 ```
 

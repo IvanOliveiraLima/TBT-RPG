@@ -71,7 +71,7 @@ Não requer token. Resposta: `{"ok":true,"service":"ai-gateway"}`
 | `create_token`      | `write` | Coloca um novo token no mapa (`map_id`, `x`, `y`; opcional: `label`, `color`, `size`, `character_id`) |
 | `move_token`        | `write` | Move token existente (`token_id`, `x`, `y`) |
 | `update_token`      | `write` | Atualiza atributos do token (`token_id`, `patch`: label/color/size/conditions/characterId/hpMax) |
-| `delete_token`      | `write` | Remove token do mapa (`token_id`) |
+| `delete_token`      | `write` | Remove token do mapa (`token_id`) e apaga a imagem dele do bucket `campaign-maps`; retorna `{deleted, id, imagePath, imageRemoved}` (+ `imageRemovalError` se a remoção falhar — o token já foi deletado, sem rollback) |
 | `publish_map`       | `write` | Publica ou esconde um mapa (`map_id`, `published: boolean`) — efeito imediato para todos os viewers |
 | `set_fog`           | `write` | Controla fog of war de um mapa (`map_id`; opcional: `enabled: boolean`, `reveal: "all"\|"none"`) |
 | `start_combat`      | `write` | Inicia o combate: ordena combatentes por iniciativa (decrescente), round=1, ativa o de maior iniciativa |
