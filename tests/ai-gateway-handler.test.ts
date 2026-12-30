@@ -824,11 +824,13 @@ describe('place_preset tool', () => {
     imagePath: 'camp-1/presets/pr-1.png',
     defaultHp: 7,
   }
+  const EMPTY_MAP = { tokens: [], areas: [], markers: [] }
   const TOKEN_RESULT = { id: 'tok-new', label: 'Goblin', color: '#c0392b', size: 1 }
 
-  it('orchestrates get_preset → create_token → storage.copy → set_token_image when preset has image', async () => {
+  it('orchestrates get_preset → get_map → create_token → storage.copy → set_token_image when preset has image (no existing)', async () => {
     const mockRpc = vi.fn()
       .mockResolvedValueOnce({ data: PRESET,       error: null } as RpcResult) // ai_get_preset
+      .mockResolvedValueOnce({ data: EMPTY_MAP,    error: null } as RpcResult) // ai_get_map (no existing)
       .mockResolvedValueOnce({ data: TOKEN_RESULT, error: null } as RpcResult) // ai_create_token
       .mockResolvedValueOnce({ data: { id: 'tok-new', imagePath: 'camp-1/tokens/tok-new.png' }, error: null } as RpcResult) // ai_set_token_image
     const mockCopy = vi.fn().mockResolvedValue({ error: null })
@@ -844,14 +846,16 @@ describe('place_preset tool', () => {
 
     // Step 1: get_preset
     expect(mockRpc).toHaveBeenNthCalledWith(1, 'ai_get_preset', expect.objectContaining({ p_preset_id: 'pr-1' }))
-    // Step 2: create_token with preset attributes
-    expect(mockRpc).toHaveBeenNthCalledWith(2, 'ai_create_token', expect.objectContaining({
+    // Step 2: get_map for auto-numbering
+    expect(mockRpc).toHaveBeenNthCalledWith(2, 'ai_get_map', expect.objectContaining({ p_map_id: 'map-1' }))
+    // Step 3: create_token with preset attributes (first placement → label unchanged)
+    expect(mockRpc).toHaveBeenNthCalledWith(3, 'ai_create_token', expect.objectContaining({
       p_map_id: 'map-1', p_x: 100, p_y: 200, p_label: 'Goblin', p_color: '#c0392b', p_size: 1, p_hp_max: 7,
     }))
-    // Step 3: storage copy
+    // Step 4: storage copy
     expect(mockCopy).toHaveBeenCalledWith('camp-1/presets/pr-1.png', 'camp-1/tokens/tok-new.png')
-    // Step 4: set_token_image
-    expect(mockRpc).toHaveBeenNthCalledWith(3, 'ai_set_token_image', expect.objectContaining({
+    // Step 5: set_token_image
+    expect(mockRpc).toHaveBeenNthCalledWith(4, 'ai_set_token_image', expect.objectContaining({
       p_token_id: 'tok-new', p_image_path: 'camp-1/tokens/tok-new.png',
     }))
   })
@@ -859,8 +863,9 @@ describe('place_preset tool', () => {
   it('skips copy and set_token_image when preset has no image', async () => {
     const presetNoImage = { ...PRESET, imagePath: null }
     const mockRpc = vi.fn()
-      .mockResolvedValueOnce({ data: presetNoImage, error: null } as RpcResult)
-      .mockResolvedValueOnce({ data: TOKEN_RESULT,  error: null } as RpcResult)
+      .mockResolvedValueOnce({ data: presetNoImage, error: null } as RpcResult) // ai_get_preset
+      .mockResolvedValueOnce({ data: EMPTY_MAP,     error: null } as RpcResult) // ai_get_map
+      .mockResolvedValueOnce({ data: TOKEN_RESULT,  error: null } as RpcResult) // ai_create_token
     const mockCopy = vi.fn()
     const db = makeDb({
       rpc: mockRpc,
@@ -872,13 +877,64 @@ describe('place_preset tool', () => {
     const res = await handleRequest(req, db)
     expect(res.status).toBe(200)
     expect(mockCopy).not.toHaveBeenCalled()
-    // only 2 RPC calls: get_preset + create_token
-    expect(mockRpc).toHaveBeenCalledTimes(2)
+    // 3 RPC calls: get_preset + get_map + create_token (no set_token_image)
+    expect(mockRpc).toHaveBeenCalledTimes(3)
   })
+
+  // ── Auto-numbering ───────────────────────────────────────────────────────────
+
+  it('second placement: renames existing "Goblin" → "Goblin 1" and creates "Goblin 2"', async () => {
+    const existingToken = { id: 'tok-existing', label: 'Goblin', x: 50, y: 50 }
+    const mapWithGoblin = { tokens: [existingToken] }
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: { ...PRESET, imagePath: null }, error: null } as RpcResult) // ai_get_preset
+      .mockResolvedValueOnce({ data: mapWithGoblin, error: null } as RpcResult) // ai_get_map
+      .mockResolvedValueOnce({ data: { id: 'tok-existing', label: 'Goblin 1' }, error: null } as RpcResult) // ai_update_token (rename)
+      .mockResolvedValueOnce({ data: { id: 'tok-new', label: 'Goblin 2' }, error: null } as RpcResult) // ai_create_token
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'place_preset', arguments: { map_id: 'map-1', preset_id: 'pr-1', x: 0, y: 0 } }, id: 4 }),
+    )
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+
+    // Rename call: existing "Goblin" → "Goblin 1"
+    expect(mockRpc).toHaveBeenNthCalledWith(3, 'ai_update_token', expect.objectContaining({
+      p_token_id: 'tok-existing', p_patch: { label: 'Goblin 1' },
+    }))
+    // Create token with label "Goblin 2"
+    expect(mockRpc).toHaveBeenNthCalledWith(4, 'ai_create_token', expect.objectContaining({
+      p_label: 'Goblin 2',
+    }))
+  })
+
+  it('third placement: "Goblin 1" + "Goblin 2" on map → no rename, creates "Goblin 3"', async () => {
+    const mapWith12 = { tokens: [
+      { id: 'tok-1', label: 'Goblin 1' },
+      { id: 'tok-2', label: 'Goblin 2' },
+    ] }
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: { ...PRESET, imagePath: null }, error: null } as RpcResult) // ai_get_preset
+      .mockResolvedValueOnce({ data: mapWith12,                     error: null } as RpcResult) // ai_get_map
+      .mockResolvedValueOnce({ data: { id: 'tok-new', label: 'Goblin 3' }, error: null } as RpcResult) // ai_create_token
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'place_preset', arguments: { map_id: 'map-1', preset_id: 'pr-1', x: 0, y: 0 } }, id: 5 }),
+    )
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    // No ai_update_token call
+    expect(mockRpc).toHaveBeenCalledTimes(3)
+    expect(mockRpc).toHaveBeenNthCalledWith(3, 'ai_create_token', expect.objectContaining({
+      p_label: 'Goblin 3',
+    }))
+  })
+
+  // ── Validation ───────────────────────────────────────────────────────────────
 
   it('returns 400 when map_id is missing', async () => {
     const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
-      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'place_preset', arguments: { preset_id: 'pr-1', x: 0, y: 0 } }, id: 4 }),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'place_preset', arguments: { preset_id: 'pr-1', x: 0, y: 0 } }, id: 6 }),
     )
     const res = await handleRequest(req, makeDb())
     expect(res.status).toBe(200)
@@ -888,7 +944,7 @@ describe('place_preset tool', () => {
 
   it('returns 400 when preset_id is missing', async () => {
     const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
-      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'place_preset', arguments: { map_id: 'map-1', x: 0, y: 0 } }, id: 5 }),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'place_preset', arguments: { map_id: 'map-1', x: 0, y: 0 } }, id: 7 }),
     )
     const res = await handleRequest(req, makeDb())
     expect(res.status).toBe(200)
@@ -898,7 +954,7 @@ describe('place_preset tool', () => {
 
   it('returns 400 when x is not a number', async () => {
     const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
-      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'place_preset', arguments: { map_id: 'map-1', preset_id: 'pr-1', x: 'bad', y: 0 } }, id: 6 }),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'place_preset', arguments: { map_id: 'map-1', preset_id: 'pr-1', x: 'bad', y: 0 } }, id: 8 }),
     )
     const res = await handleRequest(req, makeDb())
     expect(res.status).toBe(200)
@@ -908,8 +964,9 @@ describe('place_preset tool', () => {
 
   it('REST POST /v1/presets/:id/place calls place_preset', async () => {
     const mockRpc = vi.fn()
-      .mockResolvedValueOnce({ data: { ...PRESET, imagePath: null }, error: null } as RpcResult)
-      .mockResolvedValueOnce({ data: TOKEN_RESULT, error: null } as RpcResult)
+      .mockResolvedValueOnce({ data: { ...PRESET, imagePath: null }, error: null } as RpcResult) // ai_get_preset
+      .mockResolvedValueOnce({ data: EMPTY_MAP,                      error: null } as RpcResult) // ai_get_map
+      .mockResolvedValueOnce({ data: TOKEN_RESULT, error: null } as RpcResult)                   // ai_create_token
     const db = makeDb({ rpc: mockRpc })
     const req = makeRequest('/v1/presets/pr-1/place', 'POST', withToken(VALID_TOKEN),
       JSON.stringify({ map_id: 'map-1', x: 10, y: 20 }),
@@ -926,7 +983,7 @@ describe('place_preset tool', () => {
       error: { message: 'TBT_FORBIDDEN: preset not in this campaign' },
     } as RpcResult)
     const req = makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
-      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'place_preset', arguments: { map_id: 'map-1', preset_id: 'pr-other', x: 0, y: 0 } }, id: 7 }),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'place_preset', arguments: { map_id: 'map-1', preset_id: 'pr-other', x: 0, y: 0 } }, id: 9 }),
     )
     const res = await handleRequest(req, makeDb({ rpc: mockRpc }))
     expect(res.status).toBe(200)

@@ -89,8 +89,10 @@ Não requer token. Resposta: `{"ok":true,"service":"ai-gateway"}`
 > O propagação para o mestre e jogadores ocorre via polling de 5s já existente, sem nenhuma
 > subscrição nova ao Supabase Realtime.
 >
-> **Nota sobre `place_preset`:** gera **3 linhas de auditoria** (1 leitura `get_preset` + 2 escritas
-> `create_token` + `set_token_image`). Cada token recebe uma cópia própria da imagem do preset
+> **Nota sobre `place_preset`:** gera **até ~5 linhas de auditoria**: 1 leitura `get_preset`,
+> 1 leitura `get_map` (para auto-numeração), 1 escrita opcional `update_token` (renomeia o token
+> anterior quando é o 2º de uma família, ex.: "Goblin" → "Goblin 1"), 1 escrita `create_token`,
+> 1 escrita opcional `set_token_image`. Cada token recebe uma cópia própria da imagem do preset
 > (`{campaignId}/tokens/{tokenId}.ext`) — apagar o token remove só a imagem dele, sem afetar o preset.
 > O token aparece no mapa em ~1s (realtime existente) para o mestre e em ~5s (poll) para os jogadores.
 

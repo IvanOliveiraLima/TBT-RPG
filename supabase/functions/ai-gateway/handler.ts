@@ -12,6 +12,7 @@ import {
   setCombatantHp,
 } from './initiative.ts'
 import type { Combatant, InitiativeTracker } from './initiative.ts'
+import { autoNumberLabel } from './labels.ts'
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -564,10 +565,12 @@ async function callTool(
       if (error) throw error
       return data
     }
-    // ── Preset tools (Fatia 4) ──────────────────────────────────────────────
+    // ── Preset tools (Fatia 4 / 4.1) ───────────────────────────────────────────
     // list_presets + place_preset.
-    // place_preset generates ~3 audit lines (get_preset read, create_token write,
-    // set_token_image write) — legitimate distinct operations, not a duplicate-audit bug.
+    // place_preset generates up to ~5 audit lines:
+    //   get_preset (read), get_map (read), optional update_token (write, rename),
+    //   create_token (write), optional set_token_image (write).
+    // All are legitimate distinct operations, not a duplicate-audit bug.
     case 'list_presets': {
       const { data, error } = await db.rpc('ai_list_presets', { p_token_hash: hash })
       if (error) throw error
@@ -591,13 +594,38 @@ async function callTool(
       if (e1) throw e1
       const preset = presetData as Record<string, unknown>
 
-      // 2) Create token with preset attributes
+      // 2) Read current map tokens to compute an auto-numbered label
+      const { data: mapData, error: eMap } = await db.rpc('ai_get_map', {
+        p_token_hash: hash,
+        p_map_id:     mapId,
+      })
+      if (eMap) throw eMap
+      const mapObj = (mapData ?? {}) as Record<string, unknown>
+      const existingTokens = ((mapObj['tokens'] ?? []) as Array<Record<string, unknown>>)
+        .map(t => ({ id: t['id'] as string, label: (t['label'] as string | null | undefined) ?? '' }))
+
+      const { renamedId, renamedLabel, newLabel } = autoNumberLabel(
+        preset['label'] as string,
+        existingTokens,
+      )
+
+      // 2b) If a pure-name token already exists, rename it to "{base} 1"
+      if (renamedId !== null && renamedLabel !== null) {
+        const { error: eRename } = await db.rpc('ai_update_token', {
+          p_token_hash: hash,
+          p_token_id:   renamedId,
+          p_patch:      { label: renamedLabel },
+        })
+        if (eRename) throw eRename
+      }
+
+      // 3) Create token with preset attributes and computed label
       const createArgs: Record<string, unknown> = {
         p_token_hash: hash,
         p_map_id:     mapId,
         p_x:          x,
         p_y:          y,
-        p_label:      preset['label'],
+        p_label:      newLabel,
         p_color:      preset['color'],
         p_size:       preset['size'],
       }
@@ -608,7 +636,7 @@ async function callTool(
       if (e2) throw e2
       const token = tokenData as Record<string, unknown>
 
-      // 3) Copy preset image to token's own path (if the preset has art)
+      // 4) Copy preset image to token's own path (if the preset has art)
       const imagePath = preset['imagePath'] as string | null | undefined
       if (imagePath) {
         const campaignId = preset['campaignId'] as string
