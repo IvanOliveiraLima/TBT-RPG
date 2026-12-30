@@ -32,6 +32,7 @@ GET    /functions/v1/ai-gateway/v1/maps
 GET    /functions/v1/ai-gateway/v1/maps/:id
 GET    /functions/v1/ai-gateway/v1/combat
 GET    /functions/v1/ai-gateway/v1/characters
+GET    /functions/v1/ai-gateway/v1/presets
 
 POST   /functions/v1/ai-gateway/v1/tokens                        → create_token     (escopo write)
 POST   /functions/v1/ai-gateway/v1/tokens/:id/move               → move_token       (escopo write)
@@ -46,6 +47,7 @@ POST   /functions/v1/ai-gateway/v1/combat/prev-turn              → prev_turn  
 POST   /functions/v1/ai-gateway/v1/combat/combatants             → add_combatant    (escopo write)
 DELETE /functions/v1/ai-gateway/v1/combat/combatants/:id         → remove_combatant (escopo write)
 PATCH  /functions/v1/ai-gateway/v1/combat/combatants/:id/hp      → set_combatant_hp (escopo write)
+POST   /functions/v1/ai-gateway/v1/presets/:id/place             → place_preset     (escopo write)
 ```
 
 ### Health
@@ -78,12 +80,19 @@ Não requer token. Resposta: `{"ok":true,"service":"ai-gateway"}`
 | `add_combatant`     | `write` | Adiciona um combatente ao tracker (`name`, `initiative`; opcional: `hp_current`, `hp_max`, `character_id`, `token_id`) |
 | `remove_combatant`  | `write` | Remove um combatente pelo id (`combatant_id`). Se era o ativo, ancora no próximo em ordem |
 | `set_combatant_hp`  | `write` | Define o HP de um combatente (`combatant_id`, `current`; opcional: `max`) |
+| `list_presets`      | `read`  | Lista os presets de token da campanha (id, label, color, size, hasImage, defaultHp) |
+| `place_preset`      | `write` | Coloca um preset no mapa com a arte dele (`map_id`, `preset_id`, `x`, `y`). Cria o token e copia a imagem do preset |
 
 > **Nota sobre auditoria:** cada operação de combate (write) gera **2 linhas de auditoria**:
 > uma de leitura (`read/get_combat`) e uma de escrita (`write/<op>`). Isso é intencional e
 > correto — não é o bug de auditoria dupla da Fatia 1 (que gerava 2 writes para 1 op).
 > O propagação para o mestre e jogadores ocorre via polling de 5s já existente, sem nenhuma
 > subscrição nova ao Supabase Realtime.
+>
+> **Nota sobre `place_preset`:** gera **3 linhas de auditoria** (1 leitura `get_preset` + 2 escritas
+> `create_token` + `set_token_image`). Cada token recebe uma cópia própria da imagem do preset
+> (`{campaignId}/tokens/{tokenId}.ext`) — apagar o token remove só a imagem dele, sem afetar o preset.
+> O token aparece no mapa em ~1s (realtime existente) para o mestre e em ~5s (poll) para os jogadores.
 
 ## Deploy
 
@@ -191,6 +200,16 @@ curl -X PATCH $BASE/v1/combat/combatants/<combatant_id>/hp \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"current":4}'
+
+# REST — presets (Fatia 4)
+# Listar presets da campanha
+curl $BASE/v1/presets -H "Authorization: Bearer $TOKEN"
+
+# Colocar preset no mapa com arte (token com escopo write)
+curl -X POST $BASE/v1/presets/<preset_id>/place \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"map_id":"<uuid>","x":300,"y":250}'
 ```
 
 ## Configuração de cliente MCP (exemplo genérico)

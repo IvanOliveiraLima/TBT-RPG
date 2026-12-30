@@ -20,11 +20,18 @@ export interface RpcResult<T = unknown> {
   error: { message: string; code?: string } | null
 }
 
+export interface StorageBucket {
+  copy(from: string, to: string): Promise<{ error: { message: string } | null }>
+}
+
 export interface DbClient {
   rpc<T = unknown>(
     fn: string,
     args?: Record<string, unknown>,
   ): Promise<RpcResult<T>>
+  storage: {
+    from(bucket: string): StorageBucket
+  }
 }
 
 interface McpRequest {
@@ -221,6 +228,26 @@ const TOOLS = [
       required: ['combatant_id', 'current'],
     },
   },
+  // ── Preset tools (Fatia 4) ──────────────────────────────────────────────────
+  {
+    name: 'list_presets',
+    description: 'List token presets defined for this campaign. Each preset has id, label, color, size, hasImage and defaultHp.',
+    inputSchema: { type: 'object', properties: {}, required: [] },
+  },
+  {
+    name: 'place_preset',
+    description: 'Place a token preset on a map. Creates the token with the preset\'s label, color, size and default HP, and copies the preset\'s artwork to the new token. Requires write scope.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        map_id:    { type: 'string', description: 'UUID of the target map' },
+        preset_id: { type: 'string', description: 'UUID of the preset to place' },
+        x:         { type: 'number', description: 'X position (Leaflet lng, 0=left edge)' },
+        y:         { type: 'number', description: 'Y position (Leaflet lat, 0=bottom edge)' },
+      },
+      required: ['map_id', 'preset_id', 'x', 'y'],
+    },
+  },
 ]
 
 // ── Tool → scope map (for audit log on rejection) ────────────────────────────
@@ -239,6 +266,7 @@ const TOOL_SCOPE: Record<string, string> = {
   add_combatant:    'write',
   remove_combatant: 'write',
   set_combatant_hp: 'write',
+  place_preset:     'write',
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -536,6 +564,73 @@ async function callTool(
       if (error) throw error
       return data
     }
+    // ── Preset tools (Fatia 4) ──────────────────────────────────────────────
+    // list_presets + place_preset.
+    // place_preset generates ~3 audit lines (get_preset read, create_token write,
+    // set_token_image write) — legitimate distinct operations, not a duplicate-audit bug.
+    case 'list_presets': {
+      const { data, error } = await db.rpc('ai_list_presets', { p_token_hash: hash })
+      if (error) throw error
+      return data
+    }
+    case 'place_preset': {
+      const mapId    = args['map_id']
+      const presetId = args['preset_id']
+      const x        = args['x']
+      const y        = args['y']
+      if (!mapId    || typeof mapId    !== 'string') throw { message: 'TBT_VALIDATION: map_id required' }
+      if (!presetId || typeof presetId !== 'string') throw { message: 'TBT_VALIDATION: preset_id required' }
+      if (x === undefined || typeof x !== 'number')  throw { message: 'TBT_VALIDATION: x must be a number' }
+      if (y === undefined || typeof y !== 'number')  throw { message: 'TBT_VALIDATION: y must be a number' }
+
+      // 1) Read preset (authorizes + validates campaign membership)
+      const { data: presetData, error: e1 } = await db.rpc('ai_get_preset', {
+        p_token_hash: hash,
+        p_preset_id:  presetId,
+      })
+      if (e1) throw e1
+      const preset = presetData as Record<string, unknown>
+
+      // 2) Create token with preset attributes
+      const createArgs: Record<string, unknown> = {
+        p_token_hash: hash,
+        p_map_id:     mapId,
+        p_x:          x,
+        p_y:          y,
+        p_label:      preset['label'],
+        p_color:      preset['color'],
+        p_size:       preset['size'],
+      }
+      if (preset['defaultHp'] !== null && preset['defaultHp'] !== undefined) {
+        createArgs['p_hp_max'] = preset['defaultHp']
+      }
+      const { data: tokenData, error: e2 } = await db.rpc('ai_create_token', createArgs)
+      if (e2) throw e2
+      const token = tokenData as Record<string, unknown>
+
+      // 3) Copy preset image to token's own path (if the preset has art)
+      const imagePath = preset['imagePath'] as string | null | undefined
+      if (imagePath) {
+        const campaignId = preset['campaignId'] as string
+        const tokenId    = token['id'] as string
+        const ext        = imagePath.split('.').pop() ?? 'png'
+        const dest       = `${campaignId}/tokens/${tokenId}.${ext}`
+
+        const { error: copyErr } = await db.storage.from('campaign-maps').copy(imagePath, dest)
+        if (copyErr) throw { message: `TBT_INTERNAL: image copy failed: ${copyErr.message}` }
+
+        const { error: e3 } = await db.rpc('ai_set_token_image', {
+          p_token_hash: hash,
+          p_token_id:   tokenId,
+          p_image_path: dest,
+        })
+        if (e3) throw e3
+
+        token['imagePath'] = dest
+      }
+
+      return token
+    }
     default:
       throw { message: `TBT_NOT_FOUND: unknown tool ${name}` }
   }
@@ -660,6 +755,8 @@ async function handleRest(
       toolName = 'get_combat'
     } else if (seg === 'characters') {
       toolName = 'list_characters'
+    } else if (seg === 'presets') {
+      toolName = 'list_presets'
     } else {
       return json({ error: 'Not found' }, 404)
     }
@@ -746,6 +843,15 @@ async function handleRest(
     toolName = 'set_combatant_hp'
     const parts = seg.split('/')
     args = { combatant_id: parts[2], ...await readBody() }
+  }
+
+  // ── Preset REST routes (Fatia 4) ───────────────────────────────────────────
+  // POST /v1/presets/{id}/place → place_preset
+  else if (method === 'POST' && /^presets\/[^/]+\/place$/.test(seg)) {
+    toolName = 'place_preset'
+    const presetId = seg.split('/')[1]
+    const body = await readBody()
+    args = { preset_id: presetId, ...body }
   }
 
   else {
