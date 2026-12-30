@@ -49,6 +49,7 @@ DELETE /functions/v1/ai-gateway/v1/combat/combatants/:id         → remove_comb
 PATCH  /functions/v1/ai-gateway/v1/combat/combatants/:id/hp      → set_combatant_hp (escopo write)
 POST   /functions/v1/ai-gateway/v1/presets/:id/place             → place_preset     (escopo write)
 POST   /functions/v1/ai-gateway/v1/characters/:id/place          → place_character  (escopo write)
+POST   /functions/v1/ai-gateway/v1/tokens/:id/image              → upload_token_image (escopo write)
 ```
 
 ### Health
@@ -84,6 +85,7 @@ Não requer token. Resposta: `{"ok":true,"service":"ai-gateway"}`
 | `list_presets`      | `read`  | Lista os presets de token da campanha (id, label, color, size, hasImage, defaultHp) |
 | `place_preset`      | `write` | Coloca um preset no mapa com a arte dele (`map_id`, `preset_id`, `x`, `y`). Cria o token e copia a imagem do preset |
 | `place_character`   | `write` | Coloca um personagem vinculado no mapa (`map_id`, `character_id`, `x`, `y`; opcional: `color`, `size`). Token vinculado, label = nome do personagem e retrato copiado para a imagem do token quando existe. Erro se o personagem já tiver token nesse mapa |
+| `upload_token_image` | `write` | Sobe uma imagem para um token existente (`token_id`, `image_base64`; `content_type` quando base64 puro). Aceita data URL (`data:image/png;base64,...`) ou base64 puro + `content_type` (`image/png`, `image/jpeg`, `image/webp`); URL externa não é aceita. Limite de **2 MiB** decodificados e magic bytes conferidos contra o tipo declarado. Substitui a imagem atual removendo o objeto antigo quando a extensão muda; retorna `{id, imagePath, previousImagePath, previousImageRemoved}` (+ `previousImageRemovalError` se a remoção do antigo falhar) |
 
 > **Nota sobre auditoria:** cada operação de combate (write) gera **2 linhas de auditoria**:
 > uma de leitura (`read/get_combat`) e uma de escrita (`write/<op>`). Isso é intencional e
@@ -106,6 +108,16 @@ Não requer token. Resposta: `{"ok":true,"service":"ai-gateway"}`
 > (`{campaignId}/tokens/{tokenId}.ext`); como a cópia de storage é intra-bucket, o handler faz
 > download + upload. Personagem sem retrato entra só com o nome, sem erro. Requer a RPC
 > `ai_get_character` (`supabase/sql/ai_agent_place_character.sql`).
+
+> **Nota sobre `upload_token_image`:** gera **2 linhas de auditoria** de escrita:
+> `upload_token_image` (pré-checagem `ai_get_token_for_image`, que exige escopo write e
+> valida a campanha **antes** de qualquer escrita no Storage) e `set_token_image`.
+> O limite de 2 MiB é bem menor que os 10 MB da UI de propósito: imagem de token é
+> exibida numa célula da grade, o bucket é gratuito e o payload base64 (~2,7 MB de
+> texto) precisa caber numa chamada MCP. A imagem vai para o mesmo path da UI
+> (`{campaignId}/tokens/{tokenId}.ext`); trocar a extensão remove o objeto antigo e
+> falha no `ai_set_token_image` após o upload remove o objeto novo — sem órfãos.
+> Requer as RPCs de `supabase/sql/ai_agent_upload_token_image.sql`.
 
 ## Deploy
 
@@ -223,6 +235,12 @@ curl -X POST $BASE/v1/presets/<preset_id>/place \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"map_id":"<uuid>","x":300,"y":250}'
+
+# Subir imagem para um token existente (data URL ou base64 puro + content_type)
+curl -X POST $BASE/v1/tokens/<token_id>/image \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"image_base64":"data:image/png;base64,iVBORw0KGgo..."}'
 ```
 
 ## Configuração de cliente MCP (exemplo genérico)

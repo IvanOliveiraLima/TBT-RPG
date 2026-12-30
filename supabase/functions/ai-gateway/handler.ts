@@ -279,6 +279,19 @@ const TOOLS = [
       required: ['map_id', 'character_id', 'x', 'y'],
     },
   },
+  {
+    name: 'upload_token_image',
+    description: 'Upload an image for an existing token, replacing its current image. Pass image_base64 either as a data URL (data:image/png;base64,...) or as raw base64 with content_type (image/png, image/jpeg or image/webp). Decoded size limit is 2 MiB. The previous image object is removed from storage when the extension changes. Returns {id, imagePath, previousImagePath, previousImageRemoved}. Requires write scope.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        token_id:     { type: 'string', description: 'UUID of the token' },
+        image_base64: { type: 'string', description: 'Image as a data URL (data:image/png;base64,...) or raw base64. PNG, JPEG or WebP, up to 2 MiB decoded.' },
+        content_type: { type: 'string', enum: ['image/png', 'image/jpeg', 'image/webp'], description: 'MIME type of the image; required for raw base64, optional (and must match) for a data URL' },
+      },
+      required: ['token_id', 'image_base64'],
+    },
+  },
 ]
 
 // ── Tool → scope map (for audit log on rejection) ────────────────────────────
@@ -299,6 +312,7 @@ const TOOL_SCOPE: Record<string, string> = {
   set_combatant_hp: 'write',
   place_preset:     'write',
   place_character:  'write',
+  upload_token_image: 'write',
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -378,6 +392,115 @@ async function removeTokenImage(
   } catch (e) {
     return { removed: false, error: e instanceof Error ? e.message : String(e) }
   }
+}
+
+// ── Token image upload ────────────────────────────────────────────────────────
+// The UI accepts up to 10 MB (MAX_BYTES in src/services/campaign-maps.ts), but
+// a token image is rendered in one grid cell and the storage bucket is on a
+// free plan, so the gateway cap is deliberately much smaller: 2 MiB decoded.
+// That also keeps the base64 payload (~2.7 MB of text) reasonable for MCP.
+const MAX_TOKEN_IMAGE_BYTES = 2 * 1024 * 1024
+
+const TOKEN_IMAGE_TYPES: Record<string, { ext: string; magic: (b: Uint8Array) => boolean }> = {
+  'image/png': {
+    ext: 'png',
+    magic: b => b.length >= 8 &&
+      b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47 &&
+      b[4] === 0x0d && b[5] === 0x0a && b[6] === 0x1a && b[7] === 0x0a,
+  },
+  'image/jpeg': {
+    ext: 'jpg',
+    magic: b => b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff,
+  },
+  'image/webp': {
+    ext: 'webp',
+    magic: b => b.length >= 12 &&
+      b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 && // RIFF
+      b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50, // WEBP
+  },
+}
+
+function normalizeImageContentType(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const mime = value.split(';')[0].trim().toLowerCase()
+  if (mime === 'image/jpg') return 'image/jpeg'
+  return mime in TOKEN_IMAGE_TYPES ? mime : null
+}
+
+/**
+ * Decode and validate an agent-supplied token image.
+ * Accepts a data URL (`data:image/png;base64,...`) or raw base64 plus an
+ * explicit content_type. External URLs are intentionally not accepted (SSRF).
+ * The declared MIME is never trusted on its own: the magic bytes must match.
+ */
+function decodeTokenImage(
+  imageBase64: unknown,
+  contentTypeArg: unknown,
+): { bytes: Uint8Array; contentType: string; ext: string } {
+  if (typeof imageBase64 !== 'string' || !imageBase64.trim()) {
+    throw { message: 'TBT_VALIDATION: image_base64 required (data URL or raw base64)' }
+  }
+
+  let declared: string | null = null
+  let b64 = imageBase64.trim()
+  const dataUrl = /^data:([^;,]+)?(;base64)?,([\s\S]*)$/i.exec(b64)
+  if (dataUrl) {
+    if (!dataUrl[2]) {
+      throw { message: 'TBT_VALIDATION: data URL must be base64-encoded (data:image/png;base64,...)' }
+    }
+    declared = normalizeImageContentType(dataUrl[1] ?? '')
+    if (!declared) {
+      throw { message: 'TBT_VALIDATION: image type must be image/png, image/jpeg or image/webp' }
+    }
+    b64 = dataUrl[3]
+  }
+  if (contentTypeArg !== undefined && contentTypeArg !== null) {
+    const fromArg = normalizeImageContentType(contentTypeArg)
+    if (!fromArg) {
+      throw { message: 'TBT_VALIDATION: content_type must be image/png, image/jpeg or image/webp' }
+    }
+    if (declared && declared !== fromArg) {
+      throw { message: 'TBT_VALIDATION: content_type does not match the data URL image type' }
+    }
+    declared = fromArg
+  }
+  if (!declared) {
+    throw { message: 'TBT_VALIDATION: content_type required when image_base64 is raw base64 (or pass a data URL)' }
+  }
+
+  const compact = b64.replace(/\s+/g, '')
+  // Reject oversized payloads before decoding: 2 MiB ≈ 2.8M base64 chars.
+  if (compact.length > Math.ceil(MAX_TOKEN_IMAGE_BYTES / 3) * 4 + 4) {
+    throw { message: 'TBT_VALIDATION: image exceeds the 2 MiB limit for token images' }
+  }
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(compact) || compact.length % 4 === 1) {
+    throw { message: 'TBT_VALIDATION: image_base64 is not valid base64' }
+  }
+  let bytes: Uint8Array
+  try {
+    const padded = compact.padEnd(Math.ceil(compact.length / 4) * 4, '=')
+    const binary = atob(padded)
+    bytes = Uint8Array.from(binary, c => c.charCodeAt(0))
+  } catch {
+    throw { message: 'TBT_VALIDATION: image_base64 is not valid base64' }
+  }
+  if (bytes.length === 0) {
+    throw { message: 'TBT_VALIDATION: image_base64 decodes to an empty image' }
+  }
+  if (bytes.length > MAX_TOKEN_IMAGE_BYTES) {
+    throw { message: 'TBT_VALIDATION: image exceeds the 2 MiB limit for token images' }
+  }
+
+  const spec = TOKEN_IMAGE_TYPES[declared]
+  if (!spec.magic(bytes)) {
+    const detected = Object.entries(TOKEN_IMAGE_TYPES).find(([, s]) => s.magic(bytes))?.[0]
+    throw {
+      message: detected
+        ? `TBT_VALIDATION: image bytes are ${detected}, not the declared ${declared}`
+        : `TBT_VALIDATION: image bytes do not match ${declared} (not a PNG, JPEG or WebP image)`,
+    }
+  }
+  return { bytes, contentType: declared, ext: spec.ext }
 }
 
 // ── Tool dispatcher ───────────────────────────────────────────────────────────
@@ -873,6 +996,81 @@ async function callTool(
 
       return token
     }
+    // ── upload_token_image ─────────────────────────────────────────────────────
+    // Agent-supplied image for an existing token (base64; no external URLs).
+    // Generates 2 audit lines: upload_token_image (write, the pre-check RPC)
+    // and set_token_image (write). The pre-check requires write scope and
+    // validates campaign membership BEFORE any storage write, so a read-only
+    // token or a token from another campaign never reaches the bucket.
+    case 'upload_token_image': {
+      const tokenId = args['token_id']
+      if (!tokenId || typeof tokenId !== 'string') {
+        throw { message: 'TBT_VALIDATION: token_id required' }
+      }
+      // Validate/decode first: cheap, and invalid payloads never touch RPCs
+      // or storage. Magic bytes must match the declared type; 2 MiB cap.
+      const image = decodeTokenImage(args['image_base64'], args['content_type'])
+
+      // 1) Resolve token → campaign (write scope + membership) before upload
+      const { data: tokenData, error: e1 } = await db.rpc('ai_get_token_for_image', {
+        p_token_hash: hash,
+        p_token_id:   tokenId,
+      })
+      if (e1) throw e1
+      const existing = (tokenData ?? {}) as Record<string, unknown>
+      const campaignId = existing['campaignId'] as string
+      const previousFromGet = typeof existing['imagePath'] === 'string' ? existing['imagePath'] : null
+      const dest = `${campaignId}/tokens/${tokenId}.${image.ext}`
+
+      // 2) Upload (upsert: same extension overwrites the token's own object)
+      const { error: uploadErr } = await db.storage.from('campaign-maps').upload(
+        dest,
+        new Blob([image.bytes as BlobPart], { type: image.contentType }),
+        { contentType: image.contentType, upsert: true },
+      )
+      if (uploadErr) throw { message: `TBT_INTERNAL: image upload failed: ${uploadErr.message}` }
+
+      // 3) Point the token at the new object; the RPC returns the previous
+      //    path atomically so replacement cleanup cannot race another writer.
+      const { data: setData, error: e3 } = await db.rpc('ai_set_token_image', {
+        p_token_hash: hash,
+        p_token_id:   tokenId,
+        p_image_path: dest,
+      })
+      if (e3) {
+        // Remove the just-uploaded object — unless it overwrote the very
+        // object the token still references (same path): deleting it would
+        // break the current image. A token deleted mid-flight is the
+        // exception: nothing references the object anymore.
+        const msg = (e3 as { message?: string }).message ?? ''
+        if (previousFromGet !== dest || msg.includes('TBT_NOT_FOUND')) {
+          await removeTokenImage(db, dest)
+        }
+        throw e3
+      }
+      const set = (setData ?? {}) as Record<string, unknown>
+      const previousImagePath = typeof set['previousImagePath'] === 'string'
+        ? set['previousImagePath']
+        : null
+
+      // 4) Replacement with a different extension leaves the old object
+      //    behind; remove it (best-effort, failure reported, never hidden).
+      let previousImageRemoved = false
+      let previousImageRemovalError: string | undefined
+      if (previousImagePath && previousImagePath !== dest) {
+        const removal = await removeTokenImage(db, previousImagePath)
+        previousImageRemoved = removal.removed
+        previousImageRemovalError = removal.error
+      }
+
+      return {
+        id: tokenId,
+        imagePath: dest,
+        previousImagePath,
+        previousImageRemoved,
+        ...(previousImageRemovalError ? { previousImageRemovalError } : {}),
+      }
+    }
     default:
       throw { message: `TBT_NOT_FOUND: unknown tool ${name}` }
   }
@@ -1024,6 +1222,13 @@ async function handleRest(
   // ── POST /v1/tokens/{id}/move → move_token ─────────────────────────────────
   else if (method === 'POST' && /^tokens\/[^/]+\/move$/.test(seg)) {
     toolName = 'move_token'
+    const tokenId = seg.split('/')[1]
+    args = { token_id: tokenId, ...await readBody() }
+  }
+
+  // ── POST /v1/tokens/{id}/image → upload_token_image ────────────────────────
+  else if (method === 'POST' && /^tokens\/[^/]+\/image$/.test(seg)) {
+    toolName = 'upload_token_image'
     const tokenId = seg.split('/')[1]
     args = { token_id: tokenId, ...await readBody() }
   }
