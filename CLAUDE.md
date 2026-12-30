@@ -90,7 +90,7 @@ External AI agents (Claude, ChatGPT, custom scripts) can **read and operate** a 
 | File | Role |
 |------|------|
 | `index.ts` | Deno entry point; builds the Supabase client with `service_role` key and calls `handleRequest` |
-| `handler.ts` | Dual transport (MCP `/mcp` + REST `/v1/*`); authenticates; dispatches to 20 tools |
+| `handler.ts` | Dual transport (MCP `/mcp` + REST `/v1/*`); authenticates; dispatches to 21 tools |
 | `initiative.ts` | Pure copy of `src/domain/initiative.ts` functions (startCombat, nextTurn, …) — kept in sync manually |
 | `labels.ts` | Pure copy of `autoNumberLabel`/`escapeRegex` from `CampaignMapViewer.tsx` — kept in sync manually |
 | `README.md` | Complete API reference (all routes, tools, auth, curl examples, MCP client config) |
@@ -116,16 +116,21 @@ Deploy: `npx supabase functions deploy ai-gateway --project-ref <ref> --no-verif
 - Revoked tokens purged after 90 days (`pg_cron` job `trim_ai_revoked_tokens` — Sundays 03:30).
 - **RPCs never insert audit** — only `ai_authorize` logs.
 
-#### Tools (20)
+#### Tools (21)
 
 | Scope | Tools |
 |-------|-------|
 | `read` | `get_campaign`, `list_maps`, `get_map`, `get_combat`, `list_characters`, `list_presets` |
-| `write` | `create_token`, `move_token`, `update_token`, `delete_token`, `publish_map`, `set_fog`, `start_combat`, `end_combat`, `next_turn`, `prev_turn`, `add_combatant`, `remove_combatant`, `set_combatant_hp`, `place_preset` |
+| `write` | `create_token`, `move_token`, `update_token`, `delete_token`, `publish_map`, `set_fog`, `start_combat`, `end_combat`, `next_turn`, `prev_turn`, `add_combatant`, `remove_combatant`, `set_combatant_hp`, `place_preset`, `place_character` |
 
 `place_preset` orchestrates 3–5 steps: `ai_get_preset` → `ai_get_map` (for auto-numbering) →
 optional `ai_update_token` rename → `ai_create_token` → optional `storage.copy` +
 `ai_set_token_image`. The label auto-numbering mirrors `autoNumberLabel` from the front-end.
+`place_character` places a linked player character as a token labelled with the character's
+name, copying the portrait from the `character-images` bucket
+(`{ownerUserId}/{characterId}/character.ext`) to `campaign-maps`
+(`{campaignId}/tokens/{tokenId}.ext`) via download + upload (storage copy is intra-bucket);
+it rejects characters that already have a token on the map, mirroring the UI palette.
 
 #### Propagação ao mestre
 
@@ -147,6 +152,7 @@ supabase/sql/ai_agent_maps_fog_write.sql   — write tools (fog, map visibility)
 supabase/sql/realtime_maps_fog.sql         — enable Realtime on campaign_maps + campaign_map_fog
 supabase/sql/ai_agent_combat_write.sql     — combat/initiative tools
 supabase/sql/ai_agent_presets.sql          — list_presets, ai_get_preset, ai_set_token_image
+supabase/sql/ai_agent_place_character.sql  — ai_get_character (place_character)
 supabase/sql/ai_agent_cleanup_revoked.sql  — pg_cron job for 90-day purge of revoked tokens
 ```
 

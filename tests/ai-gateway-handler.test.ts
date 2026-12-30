@@ -17,6 +17,9 @@ function makeDb(overrides?: Partial<DbClient>): DbClient {
     storage: {
       from: vi.fn().mockReturnValue({
         copy: vi.fn().mockResolvedValue({ error: null }),
+        list: vi.fn().mockResolvedValue({ data: [], error: null }),
+        download: vi.fn().mockResolvedValue({ data: null, error: null }),
+        upload: vi.fn().mockResolvedValue({ error: null }),
       }),
     },
     ...overrides,
@@ -207,7 +210,8 @@ describe('POST /mcp — JSON-RPC methods', () => {
     // preset tools (Fatia 4)
     expect(names).toContain('list_presets')
     expect(names).toContain('place_preset')
-    expect(names).toHaveLength(20)
+    expect(names).toContain('place_character')
+    expect(names).toHaveLength(21)
   })
 
   it('tools/call get_campaign calls ai_get_campaign RPC', async () => {
@@ -1132,5 +1136,178 @@ describe('place_preset tool', () => {
     expect(res.status).toBe(200)
     const body = await res.json() as { error: { code: number } }
     expect(body.error.code).toBe(403)
+  })
+})
+
+describe('place_character tool', () => {
+  const CHARACTER = {
+    characterId: 'char-1',
+    campaignId: 'camp-1',
+    characterName: 'Erebus',
+    summary: 'Aasimar — Bruxo 6',
+    ownerUserId: 'user-9',
+  }
+  const EMPTY_MAP = { tokens: [], areas: [], markers: [] }
+  const TOKEN_RESULT = { id: 'tok-new', label: 'Erebus', characterId: 'char-1', color: '#C0392B', size: 1 }
+
+  function placeCharacterReq(args: Record<string, unknown>): Request {
+    return makeRequest('/mcp', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'place_character', arguments: args }, id: 2 }),
+    )
+  }
+
+  it('orchestrates get_character → get_map → portrait download → create_token → upload → set_token_image', async () => {
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: CHARACTER,    error: null } as RpcResult) // ai_get_character
+      .mockResolvedValueOnce({ data: EMPTY_MAP,    error: null } as RpcResult) // ai_get_map
+      .mockResolvedValueOnce({ data: { ...TOKEN_RESULT }, error: null } as RpcResult) // ai_create_token
+      .mockResolvedValueOnce({ data: { id: 'tok-new', imagePath: 'camp-1/tokens/tok-new.webp' }, error: null } as RpcResult) // ai_set_token_image
+    const portraitBlob = new Blob(['fake-image'], { type: 'image/webp' })
+    const mockList = vi.fn().mockResolvedValue({
+      data: [{ name: 'symbol.png' }, { name: 'character.webp' }],
+      error: null,
+    })
+    const mockDownload = vi.fn().mockResolvedValue({ data: portraitBlob, error: null })
+    const mockUpload = vi.fn().mockResolvedValue({ error: null })
+    const buckets: Record<string, unknown> = {
+      'character-images': { list: mockList, download: mockDownload },
+      'campaign-maps': { upload: mockUpload },
+    }
+    const db = makeDb({
+      rpc: mockRpc,
+      storage: { from: vi.fn((bucket: string) => buckets[bucket]) },
+    })
+    const res = await handleRequest(
+      placeCharacterReq({ map_id: 'map-1', character_id: 'char-1', x: 100, y: 200 }),
+      db,
+    )
+    expect(res.status).toBe(200)
+    const body = await res.json() as { result: { content: Array<{ text: string }> } }
+    const token = JSON.parse(body.result.content[0].text) as Record<string, unknown>
+    expect(token['imagePath']).toBe('camp-1/tokens/tok-new.webp')
+
+    expect(mockRpc).toHaveBeenNthCalledWith(1, 'ai_get_character', expect.objectContaining({ p_character_id: 'char-1' }))
+    expect(mockRpc).toHaveBeenNthCalledWith(2, 'ai_get_map', expect.objectContaining({ p_map_id: 'map-1' }))
+    // Portrait lookup uses the character owner's folder; only character.* counts
+    expect(mockList).toHaveBeenCalledWith('user-9/char-1')
+    expect(mockDownload).toHaveBeenCalledWith('user-9/char-1/character.webp')
+    // Token is linked and labelled with the character's name
+    expect(mockRpc).toHaveBeenNthCalledWith(3, 'ai_create_token', expect.objectContaining({
+      p_map_id: 'map-1', p_x: 100, p_y: 200, p_label: 'Erebus', p_character_id: 'char-1',
+    }))
+    expect(mockUpload).toHaveBeenCalledWith(
+      'camp-1/tokens/tok-new.webp',
+      portraitBlob,
+      expect.objectContaining({ contentType: 'image/webp', upsert: true }),
+    )
+    expect(mockRpc).toHaveBeenNthCalledWith(4, 'ai_set_token_image', expect.objectContaining({
+      p_token_id: 'tok-new', p_image_path: 'camp-1/tokens/tok-new.webp',
+    }))
+  })
+
+  it('places a name-only token when the character has no portrait', async () => {
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: CHARACTER,    error: null } as RpcResult) // ai_get_character
+      .mockResolvedValueOnce({ data: EMPTY_MAP,    error: null } as RpcResult) // ai_get_map
+      .mockResolvedValueOnce({ data: { ...TOKEN_RESULT }, error: null } as RpcResult) // ai_create_token
+    const mockDownload = vi.fn()
+    const mockUpload = vi.fn()
+    const buckets: Record<string, unknown> = {
+      'character-images': {
+        list: vi.fn().mockResolvedValue({ data: [{ name: 'symbol.png' }], error: null }),
+        download: mockDownload,
+      },
+      'campaign-maps': { upload: mockUpload },
+    }
+    const db = makeDb({
+      rpc: mockRpc,
+      storage: { from: vi.fn((bucket: string) => buckets[bucket]) },
+    })
+    const res = await handleRequest(
+      placeCharacterReq({ map_id: 'map-1', character_id: 'char-1', x: 0, y: 0, color: '#2c6830', size: 2 }),
+      db,
+    )
+    expect(res.status).toBe(200)
+    const body = await res.json() as { result: { content: Array<{ text: string }> } }
+    const token = JSON.parse(body.result.content[0].text) as Record<string, unknown>
+    expect(token['label']).toBe('Erebus')
+    expect(token['imagePath']).toBeUndefined()
+    expect(mockDownload).not.toHaveBeenCalled()
+    expect(mockUpload).not.toHaveBeenCalled()
+    // 3 RPC calls: get_character + get_map + create_token (no set_token_image)
+    expect(mockRpc).toHaveBeenCalledTimes(3)
+    expect(mockRpc).toHaveBeenNthCalledWith(3, 'ai_create_token', expect.objectContaining({
+      p_label: 'Erebus', p_character_id: 'char-1', p_color: '#2c6830', p_size: 2,
+    }))
+  })
+
+  it('propagates TBT_NOT_FOUND when the character is not linked to the campaign', async () => {
+    const mockRpc = vi.fn().mockResolvedValueOnce({
+      data: null,
+      error: { message: 'TBT_NOT_FOUND: character not linked to this campaign' },
+    } as RpcResult)
+    const res = await handleRequest(
+      placeCharacterReq({ map_id: 'map-1', character_id: 'char-other', x: 0, y: 0 }),
+      makeDb({ rpc: mockRpc }),
+    )
+    expect(res.status).toBe(200)
+    const body = await res.json() as { error: { code: number; message: string } }
+    expect(body.error.code).toBe(404)
+    expect(body.error.message).toContain('not linked')
+    expect(mockRpc).not.toHaveBeenCalledWith('ai_create_token', expect.anything())
+  })
+
+  it('rejects with TBT_VALIDATION when the character already has a token on the map', async () => {
+    const mapWithCharacter = { tokens: [{ id: 'tok-existing', label: 'Erebus', characterId: 'char-1' }] }
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: CHARACTER,        error: null } as RpcResult) // ai_get_character
+      .mockResolvedValueOnce({ data: mapWithCharacter, error: null } as RpcResult) // ai_get_map
+    const res = await handleRequest(
+      placeCharacterReq({ map_id: 'map-1', character_id: 'char-1', x: 0, y: 0 }),
+      makeDb({ rpc: mockRpc }),
+    )
+    expect(res.status).toBe(200)
+    const body = await res.json() as { error: { code: number; message: string } }
+    expect(body.error.code).toBe(400)
+    expect(body.error.message).toContain('already has a token')
+    expect(body.error.message).toContain('tok-existing')
+    // No token created (the extra RPC is the rejected-call audit line)
+    expect(mockRpc).not.toHaveBeenCalledWith('ai_create_token', expect.anything())
+  })
+
+  it('validates args before any RPC: missing ids, non-number position, bad color, bad size', async () => {
+    const cases: Array<Record<string, unknown>> = [
+      { character_id: 'char-1', x: 0, y: 0 },
+      { map_id: 'map-1', x: 0, y: 0 },
+      { map_id: 'map-1', character_id: 'char-1', x: 'bad', y: 0 },
+      { map_id: 'map-1', character_id: 'char-1', x: 0, y: 0, color: 'not-a-color' },
+      { map_id: 'map-1', character_id: 'char-1', x: 0, y: 0, size: 6 },
+      { map_id: 'map-1', character_id: 'char-1', x: 0, y: 0, size: 1.5 },
+    ]
+    for (const args of cases) {
+      const mockRpc = vi.fn()
+      const res = await handleRequest(placeCharacterReq(args), makeDb({ rpc: mockRpc }))
+      expect(res.status).toBe(200)
+      const body = await res.json() as { error: { code: number } }
+      expect(body.error.code).toBe(400)
+      expect(mockRpc).not.toHaveBeenCalledWith('ai_get_character', expect.anything())
+    }
+  })
+
+  it('REST POST /v1/characters/:id/place calls place_character', async () => {
+    const mockRpc = vi.fn()
+      .mockResolvedValueOnce({ data: CHARACTER,    error: null } as RpcResult) // ai_get_character
+      .mockResolvedValueOnce({ data: EMPTY_MAP,    error: null } as RpcResult) // ai_get_map
+      .mockResolvedValueOnce({ data: { ...TOKEN_RESULT }, error: null } as RpcResult) // ai_create_token
+    const db = makeDb({ rpc: mockRpc })
+    const req = makeRequest('/v1/characters/char-1/place', 'POST', withToken(VALID_TOKEN),
+      JSON.stringify({ map_id: 'map-1', x: 10, y: 20 }),
+    )
+    const res = await handleRequest(req, db)
+    expect(res.status).toBe(200)
+    expect(mockRpc).toHaveBeenCalledWith('ai_get_character', expect.objectContaining({ p_character_id: 'char-1' }))
+    expect(mockRpc).toHaveBeenCalledWith('ai_create_token', expect.objectContaining({
+      p_map_id: 'map-1', p_label: 'Erebus', p_character_id: 'char-1',
+    }))
   })
 })
